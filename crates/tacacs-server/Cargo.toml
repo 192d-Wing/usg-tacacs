@@ -71,6 +71,7 @@ opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3.14"
 rcgen = "0.14"
 usg-tacacs-client-tls.workspace = true

@@ -9,6 +9,7 @@
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;
+use usg_tacacs_proto::{FLAG_UNENCRYPTED, Transport, read_packet};
 
 #[derive(Arbitrary, Debug)]
 struct PacketInput {
@@ -32,34 +33,25 @@ fuzz_target!(|input: PacketInput| {
     let body_len = input.body.len() as u32;
     packet[8..12].copy_from_slice(&body_len.to_be_bytes());
 
-    let mut cursor = Cursor::new(packet.clone());
+    let flagged = packet[3] & FLAG_UNENCRYPTED != 0;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
 
-    // Test with None secret
-    let _ = rt.block_on(async {
-        usg_tacacs_proto::read_packet(&mut cursor, None).await
-    });
+    // Over TLS nothing is deobfuscated, and a clear flag is refused.
+    let result = rt.block_on(read_packet(&mut Cursor::new(&packet), Transport::Tls));
+    assert!(flagged || !matches!(result, Ok(Some(_))));
 
-    // Test with short secret
-    cursor = Cursor::new(packet.clone());
-    let _ = rt.block_on(async {
-        usg_tacacs_proto::read_packet(&mut cursor, Some(b"short")).await
-    });
+    // A short secret is refused, whatever the packet says.
+    let short = Transport::Legacy { secret: b"short" };
+    let result = rt.block_on(read_packet(&mut Cursor::new(&packet), short));
+    assert!(!matches!(result, Ok(Some(_))));
 
-    // Test with valid secret
-    if input.secret.len() >= 8 {
-        cursor = Cursor::new(packet.clone());
-        let _ = rt.block_on(async {
-            usg_tacacs_proto::read_packet(&mut cursor, Some(&input.secret)).await
-        });
+    // Valid secrets, one from the input and one fixed: a set flag is refused.
+    for secret in [input.secret.as_slice(), b"testsecret123".as_slice()] {
+        let legacy = Transport::Legacy { secret };
+        let result = rt.block_on(read_packet(&mut Cursor::new(&packet), legacy));
+        assert!(!flagged || !matches!(result, Ok(Some(_))));
     }
-
-    // Test with fixed valid secret
-    cursor = Cursor::new(packet);
-    let _ = rt.block_on(async {
-        usg_tacacs_proto::read_packet(&mut cursor, Some(b"testsecret123")).await
-    });
 });

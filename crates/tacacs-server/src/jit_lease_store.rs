@@ -612,7 +612,7 @@ fn rejected_authentication() -> LeaseAuthentication {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::ascii::AsciiConfig;
     use crate::config::StaticCreds;
@@ -635,11 +635,11 @@ mod tests {
     use usg_tacacs_client_tls::{AuthenResult, TacacsClient, TlsClientConfig};
     use usg_tacacs_policy::{PolicyDocument, PolicyEngine};
     use usg_tacacs_proto::{
-        AUTHEN_ACTION_LOGIN, AUTHEN_STATUS_PASS, AUTHEN_TYPE_PAP, AuthenStart, read_authen_reply,
-        write_authen_start,
+        AUTHEN_ACTION_LOGIN, AUTHEN_STATUS_PASS, AUTHEN_TYPE_PAP, AuthenStart, Transport,
+        read_authen_reply, write_authen_start,
     };
 
-    fn test_store(pool: PgPool) -> JitLeaseStore {
+    pub(crate) fn test_store(pool: PgPool) -> JitLeaseStore {
         let key = VerifierKey::new(Zeroizing::new(vec![0x5a; 32])).unwrap();
         JitLeaseStore {
             pool,
@@ -647,9 +647,9 @@ mod tests {
         }
     }
 
-    fn test_input(idempotency_key: &str, password_byte: u8) -> CreateLeaseInput {
+    pub(crate) fn test_input(idempotency_key: &str, password_byte: u8) -> CreateLeaseInput {
         CreateLeaseInput {
-            eid: CanonicalEid::parse("john.e.willman3.mil").unwrap(),
+            eid: CanonicalEid::parse("alex.q.example1.mil").unwrap(),
             icam_subject: "icam-subject-123".to_owned(),
             nad_identity: NadIdentity::parse("router-a.example.mil").unwrap(),
             authorization_groups: vec!["network:admins".to_owned()],
@@ -659,7 +659,7 @@ mod tests {
         }
     }
 
-    fn test_policy() -> PolicyEngine {
+    pub(crate) fn test_policy() -> PolicyEngine {
         PolicyEngine::from_document(PolicyDocument {
             default_allow: true,
             shell_start: HashMap::new(),
@@ -683,7 +683,7 @@ mod tests {
         .unwrap()
     }
 
-    fn write_signed_cert(
+    pub(crate) fn write_signed_cert(
         directory: &TempDir,
         stem: &str,
         dns_name: &str,
@@ -702,7 +702,9 @@ mod tests {
         (cert_path, key_path)
     }
 
-    fn test_issuer(directory: &TempDir) -> (Issuer<'static, KeyPair>, std::path::PathBuf) {
+    pub(crate) fn test_issuer(
+        directory: &TempDir,
+    ) -> (Issuer<'static, KeyPair>, std::path::PathBuf) {
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -717,10 +719,10 @@ mod tests {
         (Issuer::new(params, key), path)
     }
 
-    fn test_auth_context(store: JitLeaseStore) -> AuthContext {
+    pub(crate) fn test_auth_context(store: JitLeaseStore) -> AuthContext {
         let mut static_creds = StaticCreds::default();
         static_creds.plain.insert(
-            "john.e.willman3.mil".to_owned(),
+            "alex.q.example1.mil".to_owned(),
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
         );
         AuthContext {
@@ -732,7 +734,6 @@ mod tests {
             device_flow: None,
             username_limiter: UsernameRateLimiter::new(60, 0, 60),
             ip_limiter: IpRateLimiter::new(60, 0, 60),
-            audit_hmac_key: None,
             jit_lease_store: Some(Arc::new(store)),
             jit_managed_nads: Arc::new(HashSet::from([
                 "router-a.example.mil".to_owned(),
@@ -743,7 +744,7 @@ mod tests {
         }
     }
 
-    fn test_connection_config() -> ConnectionConfig {
+    pub(crate) fn test_connection_config() -> ConnectionConfig {
         ConnectionConfig {
             single_connect_idle_secs: 5,
             single_connect_keepalive_secs: 5,
@@ -771,8 +772,8 @@ mod tests {
         let mut stream: TcpStream = socket.connect(address).await.ok()?;
         let request = AuthenStart::builder(73, AUTHEN_ACTION_LOGIN, 0, AUTHEN_TYPE_PAP, 1)
             .with_user(
-                b"john.e.willman3.mil".to_vec(),
-                "john.e.willman3.mil".to_owned(),
+                b"alex.q.example1.mil".to_vec(),
+                "alex.q.example1.mil".to_owned(),
             )
             .with_data(password.to_vec());
         write_authen_start(&mut stream, &request, secret)
@@ -780,7 +781,7 @@ mod tests {
             .ok()?;
         tokio::time::timeout(
             Duration::from_secs(2),
-            read_authen_reply(&mut stream, Some(secret)),
+            read_authen_reply(&mut stream, Transport::Legacy { secret }),
         )
         .await
         .ok()
@@ -905,7 +906,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             router_a
-                .authenticate_pap("john.e.willman3.mil", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .authenticate_pap("alex.q.example1.mil", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
                 .await
                 .unwrap(),
             AuthenResult::Pass { .. }
@@ -920,7 +921,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             router_b
-                .authenticate_pap("john.e.willman3.mil", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .authenticate_pap("alex.q.example1.mil", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
                 .await
                 .unwrap(),
             AuthenResult::Fail { .. }
@@ -936,7 +937,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             router_a
-                .authenticate_pap("john.e.willman3.mil", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .authenticate_pap("alex.q.example1.mil", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
                 .await
                 .unwrap(),
             AuthenResult::Fail { .. }
@@ -1065,7 +1066,7 @@ mod tests {
 
         let authenticated = store
             .authenticate(
-                &CanonicalEid::parse("john.e.willman3.mil").unwrap(),
+                &CanonicalEid::parse("alex.q.example1.mil").unwrap(),
                 &NadIdentity::parse("router-a.example.mil").unwrap(),
                 &[0x41; 32],
             )
@@ -1077,7 +1078,7 @@ mod tests {
         store.revoke(metadata.lease_id).await.unwrap();
         let rejected = store
             .authenticate(
-                &CanonicalEid::parse("john.e.willman3.mil").unwrap(),
+                &CanonicalEid::parse("alex.q.example1.mil").unwrap(),
                 &NadIdentity::parse("router-a.example.mil").unwrap(),
                 &[0x41; 32],
             )

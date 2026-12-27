@@ -75,7 +75,8 @@
 //! # Exit Codes
 //!
 //! - 0: Success (keys printed to stdout, may be empty)
-//! - 1: Error (connection failed, authorization error, etc.)
+//! - 1: Error (connection failed, authorization error, `--timeout` reached, etc.);
+//!   no keys are printed
 //!
 //! # NIST SP 800-53 Security Controls
 //!
@@ -107,7 +108,7 @@ use clap::Parser;
 use std::process::ExitCode;
 use tracing::{debug, error, info};
 use usg_tacacs_client_tls::AuthorResult;
-use usg_tacacs_openssh::connect;
+use usg_tacacs_openssh::{connect, init_logging, parse_args};
 
 /// AuthorizedKeysCommand helper for TACACS+
 #[derive(Parser, Debug)]
@@ -133,15 +134,10 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = Args::parse();
+    let args: Args = parse_args();
 
     // Initialize logging (to stderr so it doesn't interfere with key output)
-    if args.debug {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_max_level(tracing::Level::DEBUG)
-            .init();
-    }
+    init_logging(args.debug);
 
     match run(&args).await {
         Ok(keys) => {
@@ -203,7 +199,9 @@ async fn run(args: &Args) -> Result<Vec<String>> {
             Vec::new()
         }
         AuthorResult::Error { server_msg, .. } => {
-            anyhow::bail!("TACACS+ server error: {}", server_msg);
+            // Text from the peer: only for --debug, not for the default log.
+            debug!(server_msg = %server_msg, "server reported an error");
+            anyhow::bail!("TACACS+ server reported an authorization error");
         }
     };
 
@@ -266,8 +264,38 @@ fn is_valid_ssh_key(key: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
 mod tests {
+    use super::support::{Behaviour, LIMIT, scripted_server};
     use super::*;
+
+    /// A server that stops answering gives an error within the limits, not keys.
+    #[tokio::test]
+    async fn silent_server_returns_no_keys() {
+        for behaviour in [Behaviour::SilentBeforeTls, Behaviour::SilentAfterTls] {
+            let (config, _server) = scripted_server(behaviour).await;
+            let ca = config.ca_cert.to_str().unwrap();
+            let (port, limit) = (config.port.to_string(), config.timeout_secs.to_string());
+            let args = Args::parse_from([
+                "tacacs-authkeys",
+                "--server",
+                &config.server,
+                "--port",
+                &port,
+                "--ca",
+                ca,
+                "--timeout",
+                &limit,
+                "alice",
+            ]);
+            let keys = tokio::time::timeout(LIMIT, run(&args));
+            let err = keys.await.expect("no time limit").unwrap_err();
+            assert!(format!("{err:#}").contains("time limit"), "{err:#}");
+        }
+    }
 
     #[test]
     fn extract_ssh_keys_from_args() {

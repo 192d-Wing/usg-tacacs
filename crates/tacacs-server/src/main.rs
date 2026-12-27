@@ -474,7 +474,7 @@ async fn setup_tls_listener(
         None => return Ok(()),
     };
 
-    log_tls_warnings(addr, &state.shared_secret);
+    log_tls_warnings(addr);
 
     let (cert, key) = resolve_tls_certificates(args, &state.est_config)?;
     let ca = args
@@ -516,7 +516,7 @@ async fn setup_tls_listener(
 }
 
 /// Log TLS-related warnings about port and encryption.
-fn log_tls_warnings(addr: std::net::SocketAddr, shared_secret: &Option<Arc<Vec<u8>>>) {
+fn log_tls_warnings(addr: std::net::SocketAddr) {
     const RFC9887_TLS_PORT: u16 = 300;
     if addr.port() != RFC9887_TLS_PORT {
         warn!(
@@ -526,11 +526,8 @@ fn log_tls_warnings(addr: std::net::SocketAddr, shared_secret: &Option<Arc<Vec<u
         );
     }
     info!(
-        "TLS mode: MD5 obfuscation applied for defense-in-depth (RFC 9887 permits TLS-only encryption)"
+        "TLS mode: TACACS+ bodies are protected by TLS only; packets without TAC_PLUS_UNENCRYPTED_FLAG are refused (RFC 9887 section 4)"
     );
-    if shared_secret.as_ref().map(|s| s.len()).unwrap_or(0) < MIN_SECRET_LEN {
-        warn!("TLS mode: shared secret missing/short; UNENCRYPTED packets will be accepted");
-    }
 }
 
 /// Resolve TLS certificate paths from EST or manual configuration.
@@ -573,7 +570,6 @@ fn build_tls_contexts(
         device_flow: state.device_flow_config.clone(),
         username_limiter: state.username_limiter.clone(),
         ip_limiter: state.ip_limiter.clone(),
-        audit_hmac_key: state.audit_hmac_key.clone(),
         jit_lease_store: state.jit_lease_store.clone(),
         jit_managed_nads: state.jit_managed_nads.clone(),
         runtime_nads: state.runtime_nads.clone(),
@@ -665,7 +661,6 @@ fn setup_legacy_listener(
         device_flow: state.device_flow_config.clone(),
         username_limiter: state.username_limiter.clone(),
         ip_limiter: state.ip_limiter.clone(),
-        audit_hmac_key: state.audit_hmac_key.clone(),
         jit_lease_store: state.jit_lease_store.clone(),
         jit_managed_nads: state.jit_managed_nads.clone(),
         runtime_nads: state.runtime_nads.clone(),
@@ -1648,6 +1643,9 @@ mod session_registry;
 mod telemetry;
 mod tls;
 mod username_limiter;
+
+#[cfg(test)]
+mod transport_flag_tests;
 
 #[cfg(test)]
 mod tests {

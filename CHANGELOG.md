@@ -7,6 +7,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Upgrade note:** upgrade the TACACS-over-TLS servers and every host that uses
+the `tacacs-openssh` helpers in the same maintenance window. A helper and a TLS
+server from different sides of this change refuse each other, so logins through
+that pair are denied until both are upgraded. While old and new TLS replicas run
+side by side, each helper is refused on some of its connections. Keep a login
+path to these hosts that does not depend on TACACS+, and plan a rollback the
+same way. Legacy TCP/49 and the management API are not affected by the flag
+change. Releases contain no prebuilt helpers; build them with
+`cargo build --locked --release -p usg-tacacs-openssh`.
+
+### Added
+
+- Added the audit event `packet_refused` with the reason
+  `unencrypted-flag-missing`, which identifies TLS peers that still send
+  packets without the flag. It records the peer, session ID, packet type,
+  sequence number, and reply type.
+- Added `TacacsClient::set_exchange_timeout` to `tacacs-client-tls`, which
+  limits the time of each request and its reply.
+
+### Changed
+
+- **Breaking TLS protocol change:** `TAC_PLUS_UNENCRYPTED_FLAG` is now required
+  in every packet over TLS, as RFC 9887 section 4 specifies. The TLS listener
+  accepts conforming devices, which it refused before, and sets the flag in
+  every reply. It answers a packet without the flag with an ERROR reply of the
+  matching type, does not process it, and closes the connection. The legacy
+  listener still refuses packets that have the flag set.
+- **Breaking TLS client change:** `tacacs-client-tls`, and with it the
+  `tacacs-openssh` helpers, sets the flag in every request and refuses a reply
+  without it. The client also checks the type, session ID, and sequence number
+  of each reply, and closes the connection after any failed exchange. The PAM
+  helper exits with 1 when a reply lacks the flag.
+- **Breaking codec API change:** the packet functions of `tacacs-proto` take a
+  `Transport` (`Legacy { secret }` or `Tls`) in place of an optional secret. A
+  missing flag over TLS is reported as `UnencryptedFlagMissing`, and
+  `apply_body_crypto` returns an error for a header that has the flag set.
+- The `--timeout` option of the `tacacs-openssh` helpers is now enforced. It
+  limits connecting, TLS handshake included, and then each request separately.
+  When it is reached, the PAM helper exits with 2 and `tacacs-authkeys` exits
+  with 1 without printing keys. A value of 0 is refused, whether it comes from
+  the command line, `TACACS_TIMEOUT`, or a configuration file.
+- The `tacacs-openssh` helpers now write warnings and errors to stderr without
+  `--debug`. These messages leave out user names, passwords, and the message
+  text of the server.
+
+### Removed
+
+- **Breaking configuration change:** removed the server option
+  `--forbid-unencrypted`, which had no effect. A server that is started with it
+  now exits with an error, so remove it from service definitions before
+  upgrading. The configuration schema no longer has `forbid_unencrypted`, and
+  `tacacs-policy-ingest` rejects configuration documents that contain it. The
+  typed YAML configuration and the Helm charts never had this setting.
+
+### Fixed
+
+- Fixed the field order in which `tacacs-client-tls` reads accounting replies.
+  Successful replies were reported as errors.
+- Malformed authentication, authorization, and accounting replies now give an
+  error and close the connection. A malformed authorization reply could
+  previously stop the client with a panic.
+- User names, passwords, arguments, and other request fields that are longer
+  than the protocol allows now give an error before anything is sent. Previous
+  versions of `tacacs-client-tls` sent a malformed request. The PAM helper
+  exits with 1 in this case once it is connected to the server.
+- Fixed the build of `tacacs-proto` without the `legacy-md5` feature.
+
+### Security
+
+- Added a fixed limit of 10 seconds for the TLS handshake on the TACACS+ TLS
+  listener. In versions up to 0.83.0, a peer that did not complete the handshake
+  could hold a connection slot.
+- The `tacacs-openssh` helpers now escape control characters and line breaks in
+  log messages and command-line errors.
+
 ## [0.83.0] - 2026-08-02
 
 ### Added

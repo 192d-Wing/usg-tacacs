@@ -232,7 +232,7 @@ mod tests {
 
     #[test]
     fn eid_requires_lowercase_ascii() {
-        assert!(CanonicalEid::parse("john.e.willman3.mil").is_ok());
+        assert!(CanonicalEid::parse("alex.q.example1.mil").is_ok());
         assert_eq!(
             CanonicalEid::parse("John.Mil").unwrap_err().code(),
             "invalid_eid"
@@ -251,7 +251,7 @@ mod tests {
     #[test]
     fn verifier_is_bound_to_eid_and_nad() {
         let key = VerifierKey::new(random_bytes(MIN_VERIFIER_KEY_BYTES)).unwrap();
-        let eid = CanonicalEid::parse("john.e.willman3.mil").unwrap();
+        let eid = CanonicalEid::parse("alex.q.example1.mil").unwrap();
         let other_eid = CanonicalEid::parse("other.user.mil").unwrap();
         let nad = NadIdentity::parse("a-an-001.a.net.example.com").unwrap();
         let other_nad = NadIdentity::parse("a-an-002.a.net.example.com").unwrap();
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn verifier_rejects_wrong_password_and_redacts_debug() {
         let key = VerifierKey::new(random_bytes(MIN_VERIFIER_KEY_BYTES)).unwrap();
-        let eid = CanonicalEid::parse("john.e.willman3.mil").unwrap();
+        let eid = CanonicalEid::parse("alex.q.example1.mil").unwrap();
         let nad = NadIdentity::parse("a-an-001.a.net.example.com").unwrap();
         let password = random_bytes(MIN_PASSWORD_BYTES);
         let wrong_password = random_bytes(MIN_PASSWORD_BYTES);
