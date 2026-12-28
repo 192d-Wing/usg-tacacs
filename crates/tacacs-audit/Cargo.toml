@@ -17,7 +17,7 @@ serde_json = "1"
 tracing = "0.1"
 
 # Time handling
-chrono = { version = "0.4", features = ["serde"] }
+time = { workspace = true }
 
 # Error handling
 anyhow = "1"

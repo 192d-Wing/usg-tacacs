@@ -7,7 +7,7 @@
 [advisories]
 ignore = [
     # rsa "Marvin Attack" timing side-channel (RUSTSEC-2023-0071).
-    # No upstream fix exists in the `rsa` crate. It is pulled transitively by
+    # Fixed in `rsa` 0.10.0, but usg-est-client requires 0.9. Pulled transitively by
     # `usg-est-client` (EST certificate enrollment), NOT by sqlx. The EST code
     # path is disabled in this deployment (est.enabled = false / no --est-*
     # flags), so RSA PKCS#1 v1.5 decryption is not exercised at runtime.
@@ -23,10 +23,3 @@ ignore = [
 # Note: cargo-audit does not auto-read this project-local file; CI passes these
 # same IDs via `cargo audit --ignore` (see .github/workflows/ci.yml). This file
 # is the human-readable record of why each is accepted.
-
-# `spin` 0.9.8 is yanked but has no known RustSec vulnerability. It is selected
-# by lazy_static's `spin_no_std` feature through num-bigint-dig, rsa, and the
-# pinned usg-est-client dependency. There is no non-yanked release satisfying
-# lazy_static's `^0.9` requirement. CI reports this warning while continuing to
-# deny vulnerabilities and unsound advisories. Remove this accommodation when
-# the EST dependency chain no longer enables lazy_static/spin_no_std.

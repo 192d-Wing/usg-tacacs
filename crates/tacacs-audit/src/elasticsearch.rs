@@ -40,12 +40,12 @@
 use crate::config::ElasticsearchConfig;
 use crate::event::AuditEvent;
 use anyhow::{Context, Result};
-use chrono::Utc;
 use elasticsearch::http::transport::{SingleNodeConnectionPool, TransportBuilder};
 use elasticsearch::http::Url;
 use elasticsearch::{BulkParts, Elasticsearch};
 use serde_json::json;
 use std::sync::Arc;
+use time::{OffsetDateTime, UtcOffset};
 use tokio::sync::Mutex;
 use tokio::time::{sleep, Duration};
 use tracing::{debug, error, warn};
@@ -183,7 +183,7 @@ impl ElasticsearchForwarder {
         let mut body_lines: Vec<String> = Vec::new();
 
         for event in events {
-            let index = self.resolve_index_name(&event.timestamp);
+            let index = self.resolve_index_name(event.timestamp);
 
             let action = json!({
                 "index": {
@@ -256,16 +256,8 @@ impl ElasticsearchForwarder {
     /// Resolve the index name with strftime formatting.
     ///
     /// Supports patterns like "tacacs-audit-%Y.%m.%d" → "tacacs-audit-2026.01.18"
-    fn resolve_index_name(&self, timestamp: &chrono::DateTime<Utc>) -> String {
-        // Simple strftime replacements
-        let pattern = &self.config.index;
-        pattern
-            .replace("%Y", &timestamp.format("%Y").to_string())
-            .replace("%m", &timestamp.format("%m").to_string())
-            .replace("%d", &timestamp.format("%d").to_string())
-            .replace("%H", &timestamp.format("%H").to_string())
-            .replace("%M", &timestamp.format("%M").to_string())
-            .replace("%S", &timestamp.format("%S").to_string())
+    fn resolve_index_name(&self, timestamp: OffsetDateTime) -> String {
+        expand_index_pattern(&self.config.index, timestamp)
     }
 
     /// Start a background task to periodically flush buffered events.
@@ -284,50 +276,48 @@ impl ElasticsearchForwarder {
     }
 }
 
+/// Replace the strftime fields of an index pattern with the UTC event time.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | AU-8 | Time Stamps | Places audit events in indexes by UTC event time |
+fn expand_index_pattern(pattern: &str, timestamp: OffsetDateTime) -> String {
+    let utc = timestamp.to_offset(UtcOffset::UTC);
+    pattern
+        .replace("%Y", &format!("{:04}", utc.year()))
+        .replace("%m", &format!("{:02}", u8::from(utc.month())))
+        .replace("%d", &format!("{:02}", utc.day()))
+        .replace("%H", &format!("{:02}", utc.hour()))
+        .replace("%M", &format!("{:02}", utc.minute()))
+        .replace("%S", &format!("{:02}", utc.second()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use time::macros::datetime;
 
     #[test]
     fn test_resolve_index_name() {
-        let config = ElasticsearchConfig {
-            enabled: true,
-            hosts: vec!["http://localhost:9200".to_string()],
-            index: "tacacs-audit-%Y.%m.%d".to_string(),
-            api_key: None,
-            username: None,
-            password: None,
-            ca_cert_file: None,
-            timeout_secs: 30,
-            batch_size: 100,
-            flush_interval_secs: 10,
-        };
-
-        let timestamp = Utc.with_ymd_and_hms(2026, 1, 18, 14, 30, 0).unwrap();
-
-        // Create a mock forwarder (we can't test actual Elasticsearch connection in unit tests)
-        // Instead, test the index name resolution logic directly
-        let pattern = &config.index;
-        let resolved = pattern
-            .replace("%Y", &timestamp.format("%Y").to_string())
-            .replace("%m", &timestamp.format("%m").to_string())
-            .replace("%d", &timestamp.format("%d").to_string());
-
+        let resolved =
+            expand_index_pattern("tacacs-audit-%Y.%m.%d", datetime!(2026-01-18 14:30 UTC));
         assert_eq!(resolved, "tacacs-audit-2026.01.18");
     }
 
     #[test]
     fn test_resolve_index_name_hourly() {
-        let pattern = "tacacs-audit-%Y.%m.%d-%H";
-        let timestamp = Utc.with_ymd_and_hms(2026, 1, 18, 14, 30, 0).unwrap();
+        let resolved = expand_index_pattern(
+            "tacacs-audit-%Y.%m.%d-%H%M%S",
+            datetime!(2026-01-18 14:30:05 UTC),
+        );
+        assert_eq!(resolved, "tacacs-audit-2026.01.18-143005");
+    }
 
-        let resolved = pattern
-            .replace("%Y", &timestamp.format("%Y").to_string())
-            .replace("%m", &timestamp.format("%m").to_string())
-            .replace("%d", &timestamp.format("%d").to_string())
-            .replace("%H", &timestamp.format("%H").to_string());
-
-        assert_eq!(resolved, "tacacs-audit-2026.01.18-14");
+    #[test]
+    fn test_resolve_index_name_uses_utc_date() {
+        let resolved = expand_index_pattern("audit-%Y.%m.%d", datetime!(2026-01-18 23:30 -05:00));
+        assert_eq!(resolved, "audit-2026.01.19");
     }
 }
