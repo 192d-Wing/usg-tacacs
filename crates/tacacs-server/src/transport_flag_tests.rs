@@ -53,11 +53,11 @@ const LEGACY_SECRET: &[u8] = b"legacy-qa-shared-secret";
 const AUTHEN: u8 = 1;
 const AUTHOR: u8 = 2;
 const ACCT: u8 = 3;
-const FLAGGED: u8 = 0x01;
+pub(crate) const FLAGGED: u8 = 0x01;
 const SINGLE: u8 = 0x04;
 
 /// A packet with a session ID of 42 and a truthful length.
-fn packet(packet_type: u8, seq_no: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+pub(crate) fn packet(packet_type: u8, seq_no: u8, flags: u8, body: &[u8]) -> Vec<u8> {
     let mut out = header(0xC0, packet_type, seq_no, flags, body.len() as u32);
     out.extend_from_slice(body);
     out
@@ -106,7 +106,7 @@ fn acct_request() -> Vec<u8> {
 }
 
 /// Each request type with its body and its status values for success and ERROR.
-fn requests() -> [(u8, Vec<u8>, u8, u8); 3] {
+pub(crate) fn requests() -> [(u8, Vec<u8>, u8, u8); 3] {
     [
         (AUTHEN, authen_start(2, &PASSWORD), 0x01, 0x07),
         (AUTHOR, author_request(), 0x01, 0x11),
@@ -132,7 +132,7 @@ fn refusal(packet_type: u8, seq_no: u8) -> Vec<u8> {
 }
 
 /// Static credentials and an allow-all policy; no managed NAD.
-fn auth_context() -> AuthContext {
+pub(crate) fn auth_context() -> AuthContext {
     let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
     let mut context = test_auth_context(test_store(pool));
     context.jit_lease_store = None;

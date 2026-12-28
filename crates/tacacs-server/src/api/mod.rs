@@ -65,7 +65,7 @@ pub use rbac::{RbacConfig, TlsPeerIdentity};
 use crate::jit_lease_store::JitLeaseStore;
 use crate::nad_reconciler::RuntimeNadRegistry;
 use crate::nad_store::NadStore;
-use crate::server::PolicyReloadRequest;
+use crate::server::{ConnLimiter, PolicyReloadRequest, accept_tls};
 use crate::session_registry::SessionRegistry;
 use axum::body::Body;
 use hyper_util::rt::TokioIo;
@@ -128,20 +128,26 @@ fn x509_identity_candidates(x509: &X509) -> Vec<String> {
 /// - SC-8: TLS handshake with mTLS client validation
 /// - IA-3: Client certificate CN extracted and attached to requests
 /// - AU-12: Log TLS handshake failures
+/// - SC-5: Per-IP connection limit, then a time limit on the handshake
 async fn handle_tls_connection(
     stream: tokio::net::TcpStream,
     peer_addr: SocketAddr,
     acceptor: TlsAcceptor,
     app: axum::Router,
+    limiter: ConnLimiter,
 ) {
-    match acceptor.accept(stream).await {
+    let Some(_guard) = limiter.try_acquire(peer_addr.ip()).await else {
+        warn!(peer = %peer_addr, "API connection rejected: per-peer limit exceeded");
+        return;
+    };
+    match accept_tls(&acceptor, stream).await {
         Ok(tls_stream) => {
             // NIST IA-3: Extract client identity from TLS certificate
             let peer_identity = extract_client_identities(&tls_stream);
             serve_tls_api_connection(tls_stream, peer_addr, app, peer_identity).await;
         }
         Err(e) => {
-            warn!(peer = %peer_addr, error = %e, "TLS handshake failed for API connection");
+            warn!(peer = %peer_addr, error = %format_args!("{e:#}"), "TLS handshake failed for API connection");
         }
     }
 }
@@ -217,6 +223,7 @@ pub async fn serve_api(
     jit_lease_store: Option<Arc<JitLeaseStore>>,
     nad_store: Option<Arc<NadStore>>,
     runtime_nads: Option<Arc<RuntimeNadRegistry>>,
+    conn_limiter: ConnLimiter,
 ) -> anyhow::Result<()> {
     let tls_acceptor = require_mtls_acceptor(acceptor)?;
     let app = build_api_router(
@@ -233,6 +240,16 @@ pub async fn serve_api(
     );
     let listener = TcpListener::bind(addr).await?;
     info!(addr = %addr, tls = true, "Management API server listening");
+    accept_api_connections(listener, tls_acceptor, app, conn_limiter).await
+}
+
+/// Accept management connections until the process ends.
+async fn accept_api_connections(
+    listener: TcpListener,
+    tls_acceptor: TlsAcceptor,
+    app: axum::Router,
+    conn_limiter: ConnLimiter,
+) -> anyhow::Result<()> {
     loop {
         let (stream, peer_addr) = match listener.accept().await {
             Ok(conn) => conn,
@@ -243,8 +260,9 @@ pub async fn serve_api(
         };
         let acceptor = tls_acceptor.clone();
         let app = app.clone();
+        let limiter = conn_limiter.clone();
         tokio::spawn(async move {
-            handle_tls_connection(stream, peer_addr, acceptor, app).await;
+            handle_tls_connection(stream, peer_addr, acceptor, app, limiter).await;
         });
     }
 }
@@ -263,8 +281,10 @@ mod tests {
     };
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use rustls::{ClientConfig, RootCertStore, ServerConfig};
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use tokio::time::timeout;
     use tokio_rustls::TlsConnector;
 
     struct TestPki {
@@ -356,7 +376,7 @@ mod tests {
         tokio::spawn(async move {
             let (stream, peer) = listener.accept().await.unwrap();
             let app = Router::new().route("/probe", get(|| async { "ok" }));
-            handle_tls_connection(stream, peer, acceptor, app).await;
+            handle_tls_connection(stream, peer, acceptor, app, ConnLimiter::new(1)).await;
         });
         address
     }
@@ -425,5 +445,68 @@ mod tests {
 
         let address = run_one_connection(server_acceptor(&pki)).await;
         assert_connection_rejected(address, client_connector(&pki, true, false)).await;
+    }
+
+    /// Move the clock of all timers forward. It is paused for the jump only, because
+    /// a paused clock also runs ahead while the test waits for a socket.
+    async fn skip(duration: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(duration).await;
+        tokio::time::resume();
+    }
+
+    /// A peer that sends nothing holds its slot until the handshake limit, further
+    /// connections from its address are refused, and then the slot is free again.
+    #[tokio::test]
+    async fn management_listener_limits_handshake_time_and_connections() {
+        const WAIT: Duration = Duration::from_secs(4);
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let pki = test_pki();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route("/probe", get(|| async { "ok" }));
+        let acceptor = server_acceptor(&pki);
+        let server = tokio::spawn(accept_api_connections(
+            listener,
+            acceptor,
+            app,
+            ConnLimiter::new(1),
+        ));
+        let mut bytes = Vec::new();
+        let mut silent = TcpStream::connect(address).await.unwrap();
+        let mut second = TcpStream::connect(address).await.unwrap();
+        let refused = timeout(WAIT, second.read_to_end(&mut bytes)).await;
+        assert_eq!(refused.expect("second peer is not refused").unwrap(), 0);
+
+        skip(Duration::from_secs(9)).await;
+        let early = timeout(Duration::from_millis(100), silent.read_to_end(&mut bytes)).await;
+        assert!(early.is_err(), "dropped before the limit");
+        skip(Duration::from_secs(1)).await;
+        let dropped = timeout(WAIT, silent.read_to_end(&mut bytes)).await;
+        assert_eq!(dropped.expect("silent peer is not dropped").unwrap(), 0);
+
+        let connector = client_connector(&pki, true, true);
+        let mut stream = connect(address, connector).await.unwrap();
+        stream
+            .write_all(b"GET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        assert!(bytes.starts_with(b"HTTP/1.1 200 OK"));
+        server.abort();
+    }
+
+    /// The handshake limit on its own, without the connection limit.
+    #[tokio::test]
+    async fn management_handshake_has_a_time_limit() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let address = run_one_connection(server_acceptor(&test_pki())).await;
+        let mut silent = TcpStream::connect(address).await.unwrap();
+        // Let the server begin the handshake before the clock moves.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        skip(Duration::from_secs(10)).await;
+        let mut bytes = Vec::new();
+        let dropped = timeout(Duration::from_secs(4), silent.read_to_end(&mut bytes)).await;
+        assert_eq!(dropped.expect("silent peer is not dropped").unwrap(), 0);
     }
 }

@@ -214,7 +214,7 @@ impl ConnLimiter {
     /// | Control | Name | Implementation |
     /// |---------|------|----------------|
     /// | AC-10 | Concurrent Session Control | Enforces maximum concurrent connections per IP |
-    async fn try_acquire(&self, ip: IpAddr) -> Option<ConnGuard> {
+    pub(crate) async fn try_acquire(&self, ip: IpAddr) -> Option<ConnGuard> {
         let normalized = normalize_ip(ip);
         if self.max_per_ip == 0 {
             return Some(ConnGuard {
@@ -273,7 +273,7 @@ enum LoopControl {
     Break,
 }
 
-struct ConnGuard {
+pub(crate) struct ConnGuard {
     ip: IpAddr,
     limiter: ConnLimiter,
 }
@@ -1302,7 +1302,7 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// | Control | Name | Implementation |
 /// |---------|------|----------------|
 /// | SC-5 | Denial of Service Protection | Fixed time limit on the handshake |
-async fn accept_tls(
+pub(crate) async fn accept_tls(
     acceptor: &TlsAcceptor,
     socket: tokio::net::TcpStream,
 ) -> Result<TlsStream<tokio::net::TcpStream>> {
@@ -1406,7 +1406,9 @@ struct LegacyNadSources {
 impl LegacyNadSources {
     /// Secret and JIT identity for one source address, from one snapshot.
     ///
-    /// `fallback` applies when the active map holds no secret at all.
+    /// `fallback` applies only without a runtime registry, and only when no NAD has
+    /// its own secret. With a registry, an unknown source gets no secret: it may be a
+    /// managed NAD whose secret is unavailable, which must not lose its identity.
     ///
     /// # NIST Controls
     ///
@@ -1419,20 +1421,19 @@ impl LegacyNadSources {
         fallback: Option<&Arc<Vec<u8>>>,
     ) -> (Option<Arc<Vec<u8>>>, Option<NadIdentity>) {
         let source = normalize_ip(source);
-        let snapshot = self.runtime_nads.as_ref().map(|nads| nads.snapshot());
-        let (secrets, identities) = match snapshot.as_ref() {
-            Some(active) => (
-                active.legacy_secrets.as_ref(),
-                active.legacy_identities.as_ref(),
-            ),
-            None => (self.secrets.as_ref(), self.jit_identities.as_ref()),
-        };
-        let secret = if secrets.is_empty() {
+        if let Some(registry) = &self.runtime_nads {
+            let active = registry.snapshot();
+            return (
+                active.legacy_secrets.get(&source).cloned(),
+                active.legacy_identities.get(&source).cloned(),
+            );
+        }
+        let secret = if self.secrets.is_empty() {
             fallback.cloned()
         } else {
-            secrets.get(&source).cloned()
+            self.secrets.get(&source).cloned()
         };
-        (secret, identities.get(&source).cloned())
+        (secret, self.jit_identities.get(&source).cloned())
     }
 }
 
@@ -1727,12 +1728,32 @@ fn validate_acct_single_connect(
     None
 }
 
-/// Log a reply that did not reach the peer.
+/// Time limit for one whole reply. A peer that does not read holds its connection,
+/// and its slot in the per-IP limit, no longer than this.
+const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Write one reply within the time limit.
 ///
-/// For ERROR and capability replies only: the request is refused or audited in any
-/// case, so nothing else depends on them.
-fn log_unsent(result: Result<()>) {
-    if let Err(err) = result {
+/// After an error the reply can be incomplete on the wire, so the caller must close
+/// the connection.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-5 | Denial of Service Protection | Fixed time limit on every reply |
+async fn send_reply(write: impl Future<Output = Result<()>>) -> Result<()> {
+    timeout(REPLY_WRITE_TIMEOUT, write)
+        .await
+        .context("time limit for the reply reached")?
+}
+
+/// Send a reply after which the connection closes in any case, and log a failure.
+///
+/// For ERROR replies only: the request is refused and audited before, so nothing
+/// else depends on them.
+async fn try_send_reply(write: impl Future<Output = Result<()>>) {
+    if let Err(err) = send_reply(write).await {
         debug!(error = %format_args!("{err:#}"), "reply not sent");
     }
 }
@@ -1781,7 +1802,8 @@ where
             capabilities: cap.capabilities,
             tlvs: Vec::new(),
         };
-        usg_tacacs_proto::write_capability(stream, &cap.header, &resp, transport).await?;
+        let write = usg_tacacs_proto::write_capability(stream, &cap.header, &resp, transport);
+        send_reply(write).await?;
     }
 
     Ok(())
@@ -2083,7 +2105,13 @@ where
         "rfc-validate",
         &response.data,
     );
-    log_unsent(write_author_response(stream, &request.header, &response, transport).await);
+    try_send_reply(write_author_response(
+        stream,
+        &request.header,
+        &response,
+        transport,
+    ))
+    .await;
     Ok(LoopControl::Break)
 }
 
@@ -2103,7 +2131,13 @@ where
         "single-connect",
         Some("violation".into()),
     );
-    log_unsent(write_author_response(stream, &request.header, &response, transport).await);
+    try_send_reply(write_author_response(
+        stream,
+        &request.header,
+        &response,
+        transport,
+    ))
+    .await;
     Ok(LoopControl::Break)
 }
 
@@ -2281,9 +2315,14 @@ where
         warn!(error = %err, peer = %peer, "authorization header invalid");
     }
 
-    write_author_response(stream, &request.header, &decision, transport)
-        .await
-        .with_context(|| "sending TACACS+ response")?;
+    send_reply(write_author_response(
+        stream,
+        &request.header,
+        &decision,
+        transport,
+    ))
+    .await
+    .with_context(|| "sending TACACS+ response")?;
 
     Ok(LoopControl::Continue)
 }
@@ -2488,7 +2527,13 @@ where
         "rfc-validate",
         &meta,
     );
-    log_unsent(write_accounting_response(stream, &request.header, &response, transport).await);
+    try_send_reply(write_accounting_response(
+        stream,
+        &request.header,
+        &response,
+        transport,
+    ))
+    .await;
     Ok(LoopControl::Break)
 }
 
@@ -2608,7 +2653,13 @@ where
             data: String::new(),
             args: Vec::new(),
         };
-        log_unsent(write_accounting_response(stream, &request.header, &response, transport).await);
+        try_send_reply(write_accounting_response(
+            stream,
+            &request.header,
+            &response,
+            transport,
+        ))
+        .await;
         return Ok(LoopControl::Break);
     }
 
@@ -2639,9 +2690,14 @@ where
         );
     }
 
-    write_accounting_response(stream, &request.header, &response, transport)
-        .await
-        .with_context(|| "sending TACACS+ accounting response")?;
+    send_reply(write_accounting_response(
+        stream,
+        &request.header,
+        &response,
+        transport,
+    ))
+    .await
+    .with_context(|| "sending TACACS+ accounting response")?;
 
     Ok(LoopControl::Continue)
 }
@@ -2707,7 +2763,7 @@ where
                     "rfc-validate",
                     &err.to_string(),
                 );
-                log_unsent(write_authen_reply(stream, &start.header, &reply, transport).await);
+                try_send_reply(write_authen_reply(stream, &start.header, &reply, transport)).await;
                 return Ok(false);
             }
         }
@@ -2730,7 +2786,7 @@ where
                     "rfc-validate",
                     &err.to_string(),
                 );
-                log_unsent(write_authen_reply(stream, &cont.header, &reply, transport).await);
+                try_send_reply(write_authen_reply(stream, &cont.header, &reply, transport)).await;
                 return Ok(false);
             }
         }
@@ -2859,7 +2915,7 @@ where
         "sequence",
         &err.to_string(),
     );
-    log_unsent(write_authen_reply(stream, &cont.header, &reply, transport).await);
+    try_send_reply(write_authen_reply(stream, &cont.header, &reply, transport)).await;
     Ok(())
 }
 
@@ -3762,7 +3818,7 @@ where
         sanitize_locked_out_message(&mut reply, &failure_msg);
     }
 
-    write_authen_reply(stream, header, &reply, transport)
+    send_reply(write_authen_reply(stream, header, &reply, transport))
         .await
         .with_context(|| "sending TACACS+ auth reply")?;
 
@@ -3833,7 +3889,7 @@ where
         server_msg_raw: Vec::new(),
         data: Vec::new(),
     };
-    log_unsent(write_authen_reply(stream, header, &reply, transport).await);
+    try_send_reply(write_authen_reply(stream, header, &reply, transport)).await;
     Ok(LoopControl::Break)
 }
 
@@ -4227,7 +4283,7 @@ where
             .await
         }
         Packet::Capability(cap) => {
-            log_unsent(handle_capability_packet(stream, &cap, peer, transport).await);
+            handle_capability_packet(stream, &cap, peer, transport).await?;
             Ok(LoopControl::Continue)
         }
         Packet::Accounting(req) => {
@@ -4578,6 +4634,9 @@ where
             jit,
         )
         .await;
+        if let Err(err) = &ctrl {
+            warn!(error = %format_args!("{err:#}"), peer = %peer, "reply failed; closing connection");
+        }
         if matches!(ctrl, Ok(LoopControl::Break) | Err(_)) {
             break;
         }
@@ -5630,5 +5689,66 @@ mod legacy_nad_source_tests {
         sources.secrets = Arc::new(HashMap::new());
         assert_eq!(sources.lookup(known, Some(&shared)).0, Some(shared));
         assert_eq!(sources.lookup(known, None).0, None);
+    }
+}
+
+#[cfg(test)]
+mod reply_limit_tests {
+    use super::*;
+    use crate::jit_lease_store::tests::test_connection_config;
+    use crate::transport_flag_tests::{FLAGGED, auth_context, packet, requests};
+
+    /// Send one request, never read the reply, and wait for the end of the connection.
+    async fn serve_peer_that_does_not_read(request: Vec<u8>) -> Duration {
+        // Smaller than any reply, so the server cannot finish its write.
+        let (mut client, server) = tokio::io::duplex(8);
+        let conn_cfg = test_connection_config();
+        let peer: SocketAddr = "192.0.2.1:49".parse().unwrap();
+        let guard = conn_cfg.conn_limiter.try_acquire(peer.ip()).await.unwrap();
+        let registry = Arc::new(SessionRegistry::new());
+        let begin = tokio::time::Instant::now();
+        let served = handle_connection(
+            server,
+            peer,
+            auth_context(),
+            &conn_cfg,
+            guard,
+            registry.clone(),
+            Transport::Tls,
+        );
+        let sent = client.write_all(&request);
+        let both = async { tokio::join!(served, sent) };
+        let ended = timeout(Duration::from_secs(120), both).await;
+        let (result, sent) = ended.expect("the reply has no time limit");
+        result.unwrap();
+        sent.unwrap();
+        assert_eq!(registry.session_count().await, 0);
+        begin.elapsed()
+    }
+
+    /// The clock is paused, so it moves only when every task waits for a timer.
+    #[tokio::test(start_paused = true)]
+    async fn peer_that_does_not_read_is_dropped() {
+        let capability = (
+            usg_tacacs_proto::TYPE_CAPABILITY,
+            vec![1, CAPABILITY_FLAG_REQUEST, 0, 9, 0, 0, 0, 1],
+        );
+        let valid = requests().map(|(kind, body, _, _)| (kind, body));
+        for (kind, body) in valid.into_iter().chain([capability]) {
+            let request = packet(kind, 1, FLAGGED, &body);
+            let elapsed = serve_peer_that_does_not_read(request).await;
+            assert_eq!(elapsed.as_secs(), 10, "packet type {kind}");
+        }
+    }
+
+    /// ERROR replies have the same limit: here to a PAP login without a
+    /// password.
+    #[tokio::test(start_paused = true)]
+    async fn error_reply_has_the_same_limit() {
+        let (kind, mut body, _, _) = requests()[0].clone();
+        let password_length = usize::from(std::mem::take(&mut body[7]));
+        body.truncate(body.len() - password_length);
+        let elapsed = serve_peer_that_does_not_read(packet(kind, 1, FLAGGED, &body)).await;
+        assert_eq!(elapsed.as_secs(), 10);
     }
 }

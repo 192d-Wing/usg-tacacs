@@ -42,6 +42,15 @@ pub struct RuntimeNadSnapshot {
     pub reconciled_at: time::OffsetDateTime,
 }
 
+/// A legacy NAD from the command line or the environment, for a server without YAML.
+#[derive(Clone)]
+pub struct CliNad {
+    pub source_address: IpAddr,
+    pub secret: Arc<Vec<u8>>,
+    /// `None` for a NAD that is not JIT-managed.
+    pub identity: Option<NadIdentity>,
+}
+
 #[derive(Debug, Clone)]
 pub struct NadReconciler {
     secret_root: PathBuf,
@@ -50,6 +59,7 @@ pub struct NadReconciler {
 pub struct RuntimeNadRegistry {
     store: Arc<NadStore>,
     yaml: Arc<Vec<Nad>>,
+    cli: Arc<Vec<CliNad>>,
     reconciler: NadReconciler,
     current: ArcSwap<RuntimeNadSnapshot>,
 }
@@ -58,6 +68,8 @@ pub struct RuntimeNadRegistry {
 struct SnapshotBuilder {
     names: HashSet<String>,
     addresses: HashSet<IpAddr>,
+    /// Addresses of CLI NADs without a JIT identity.
+    unmanaged_addresses: HashSet<IpAddr>,
     certificate_identities: HashSet<String>,
     api_certificate_conflicts: HashSet<String>,
     legacy_secrets: HashMap<IpAddr, Arc<Vec<u8>>>,
@@ -71,13 +83,16 @@ impl NadReconciler {
         Self { secret_root }
     }
 
-    pub fn reconcile(&self, yaml: &[Nad], api: &[NadRecord]) -> RuntimeNadSnapshot {
+    pub fn reconcile(&self, yaml: &[Nad], cli: &[CliNad], api: &[NadRecord]) -> RuntimeNadSnapshot {
         let mut builder = SnapshotBuilder {
             api_certificate_conflicts: duplicate_api_certificates(api),
             ..SnapshotBuilder::default()
         };
         for nad in yaml {
             builder.add_yaml(nad);
+        }
+        for nad in cli {
+            builder.add_cli(nad);
         }
         for nad in api {
             builder.add_api(nad, &self.secret_root);
@@ -90,15 +105,17 @@ impl RuntimeNadRegistry {
     pub async fn initialize(
         store: Arc<NadStore>,
         yaml: Vec<Nad>,
+        cli: Vec<CliNad>,
         secret_root: PathBuf,
     ) -> Result<Self, NadStoreError> {
         let reconciler = NadReconciler::new(secret_root);
         let records = store.list().await?;
-        let snapshot = reconciler.reconcile(&yaml, &records);
+        let snapshot = reconciler.reconcile(&yaml, &cli, &records);
         observe_metrics(&snapshot);
         Ok(Self {
             store,
             yaml: Arc::new(yaml),
+            cli: Arc::new(cli),
             reconciler,
             current: ArcSwap::from_pointee(snapshot),
         })
@@ -119,7 +136,7 @@ impl RuntimeNadRegistry {
                 return Err(error);
             }
         };
-        let snapshot = Arc::new(self.reconciler.reconcile(&self.yaml, &records));
+        let snapshot = Arc::new(self.reconciler.reconcile(&self.yaml, &self.cli, &records));
         observe_metrics(&snapshot);
         self.current.store(snapshot.clone());
         Ok(snapshot)
@@ -173,8 +190,25 @@ impl SnapshotBuilder {
         }
     }
 
+    fn add_cli(&mut self, nad: &CliNad) {
+        let address = normalize_ip(nad.source_address);
+        self.addresses.insert(address);
+        self.legacy_secrets.insert(address, nad.secret.clone());
+        if let Some(identity) = &nad.identity {
+            self.names.insert(identity.as_str().to_owned());
+            self.legacy_identities.insert(address, identity.clone());
+        } else {
+            self.unmanaged_addresses.insert(address);
+        }
+    }
+
     fn add_api(&mut self, nad: &NadRecord, secret_root: &Path) {
         let address = normalize_ip(nad.source_address);
+        // Every API NAD is JIT-managed. The CLI entry would let it log in without its
+        // identity, so neither of the two is active.
+        if self.unmanaged_addresses.contains(&address) {
+            self.legacy_secrets.remove(&address);
+        }
         if self.names.contains(&nad.name) || self.addresses.contains(&address) {
             self.record_status(nad, ReconciliationState::Conflict, "yaml_or_api_conflict");
             return;
@@ -372,8 +406,11 @@ mod tests {
                 certificate_identities: vec!["api.example.mil".to_owned()],
             },
         );
-        let snapshot = NadReconciler::new(PathBuf::from("/run/secrets/nads"))
-            .reconcile(&[yaml], std::slice::from_ref(&api));
+        let snapshot = NadReconciler::new(PathBuf::from("/run/secrets/nads")).reconcile(
+            &[yaml],
+            &[],
+            std::slice::from_ref(&api),
+        );
         assert_eq!(
             snapshot.statuses[&api.nad_id].state,
             ReconciliationState::Conflict
@@ -394,8 +431,11 @@ mod tests {
                 secret_ref: outside.display().to_string(),
             },
         );
-        let snapshot = NadReconciler::new(directory.path().to_path_buf())
-            .reconcile(&[], std::slice::from_ref(&api));
+        let snapshot = NadReconciler::new(directory.path().to_path_buf()).reconcile(
+            &[],
+            &[],
+            std::slice::from_ref(&api),
+        );
         assert_eq!(
             snapshot.statuses[&api.nad_id].state,
             ReconciliationState::SecretUnavailable
@@ -416,8 +456,11 @@ mod tests {
                 secret_ref: secret_path.display().to_string(),
             },
         );
-        let snapshot = NadReconciler::new(directory.path().to_path_buf())
-            .reconcile(&[], std::slice::from_ref(&api));
+        let snapshot = NadReconciler::new(directory.path().to_path_buf()).reconcile(
+            &[],
+            &[],
+            std::slice::from_ref(&api),
+        );
         assert_eq!(
             snapshot.statuses[&api.nad_id].state,
             ReconciliationState::Active
@@ -442,8 +485,11 @@ mod tests {
                 certificate_identities: vec!["router.example.mil".to_owned()],
             },
         );
-        let snapshot = NadReconciler::new(PathBuf::from("/run/secrets/nads"))
-            .reconcile(&[yaml], std::slice::from_ref(&api));
+        let snapshot = NadReconciler::new(PathBuf::from("/run/secrets/nads")).reconcile(
+            &[yaml],
+            &[],
+            std::slice::from_ref(&api),
+        );
         assert_eq!(
             snapshot.statuses[&api.nad_id].state,
             ReconciliationState::Conflict
@@ -466,8 +512,11 @@ mod tests {
                 certificate_identities: vec!["router.example.mil".to_owned()],
             },
         );
-        let snapshot = NadReconciler::new(PathBuf::from("/run/secrets/nads"))
-            .reconcile(&[], &[first.clone(), second.clone()]);
+        let snapshot = NadReconciler::new(PathBuf::from("/run/secrets/nads")).reconcile(
+            &[],
+            &[],
+            &[first.clone(), second.clone()],
+        );
         assert_eq!(
             snapshot.statuses[&first.nad_id].state,
             ReconciliationState::Conflict
@@ -479,6 +528,62 @@ mod tests {
         assert!(!snapshot.tls_identities.contains_key("router.example.mil"));
     }
 
+    fn cli_nad(address: &str, identity: Option<&str>) -> CliNad {
+        CliNad {
+            source_address: address.parse().unwrap(),
+            secret: Arc::new(b"cli-shared-secret".to_vec()),
+            identity: identity.map(|name| NadIdentity::parse(name).unwrap()),
+        }
+    }
+
+    fn api_tls(name: &str, address: &str) -> NadRecord {
+        let authentication = ApiAuthentication::Tls {
+            certificate_identities: vec![format!("{name}.example.mil")],
+        };
+        api_nad(name, address, authentication)
+    }
+
+    #[test]
+    fn cli_baseline_is_active_and_wins_conflicts() {
+        let cli = [cli_nad("::ffff:192.0.2.10", Some("oopl-an-001"))];
+        let same_name = api_tls("oopl-an-001", "192.0.2.11");
+        let same_address = api_tls("oopl-an-002", "192.0.2.10");
+        let snapshot = NadReconciler::new(PathBuf::from("/run/secrets/nads")).reconcile(
+            &[],
+            &cli,
+            &[same_name.clone(), same_address.clone()],
+        );
+        let address: IpAddr = "192.0.2.10".parse().unwrap();
+        assert_eq!(snapshot.legacy_secrets[&address], cli[0].secret);
+        assert_eq!(snapshot.legacy_identities[&address].as_str(), "oopl-an-001");
+        for api in [same_name, same_address] {
+            assert_eq!(
+                snapshot.statuses[&api.nad_id].state,
+                ReconciliationState::Conflict
+            );
+        }
+        assert!(snapshot.tls_identities.is_empty());
+    }
+
+    /// A managed NAD must not log in as the unmanaged device that shares its address.
+    #[test]
+    fn unmanaged_cli_nad_is_refused_when_a_managed_nad_claims_its_address() {
+        let cli = [cli_nad("192.0.2.10", None), cli_nad("192.0.2.11", None)];
+        let api = api_tls("oopl-an-001", "192.0.2.10");
+        let snapshot = NadReconciler::new(PathBuf::from("/run/secrets/nads")).reconcile(
+            &[],
+            &cli,
+            std::slice::from_ref(&api),
+        );
+        assert_eq!(
+            snapshot.statuses[&api.nad_id].state,
+            ReconciliationState::Conflict
+        );
+        assert!(!snapshot.legacy_secrets.contains_key(&cli[0].source_address));
+        assert!(snapshot.legacy_secrets.contains_key(&cli[1].source_address));
+        assert!(snapshot.legacy_identities.is_empty());
+    }
+
     #[sqlx::test]
     async fn postgres_refresh_atomically_activates_api_nad(pool: sqlx::PgPool) {
         let directory = TempDir::new().unwrap();
@@ -487,6 +592,7 @@ mod tests {
         let store = Arc::new(NadStore::new(pool, Arc::new(vec![0x42; 32])).unwrap());
         let registry = RuntimeNadRegistry::initialize(
             store.clone(),
+            Vec::new(),
             Vec::new(),
             directory.path().to_path_buf(),
         )

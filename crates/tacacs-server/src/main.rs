@@ -753,6 +753,8 @@ fn setup_management_api(
     let jit_lease_store = state.jit_lease_store.clone();
     let nad_store = state.nad_store.clone();
     let runtime_nads = state.runtime_nads.clone();
+    // Own counts: TACACS+ connections must not use up the management limit.
+    let conn_limiter = ConnLimiter::new(args.max_connections_per_ip);
 
     handles.push(tokio::spawn(async move {
         if let Err(err) = crate::api::serve_api(
@@ -768,6 +770,7 @@ fn setup_management_api(
             jit_lease_store,
             nad_store,
             runtime_nads,
+            conn_limiter,
         )
         .await
         {
@@ -1194,7 +1197,9 @@ async fn build_app_state(
     let (username_limiter, ip_limiter) = setup_request_limiters(args);
     let (est_provider, est_config) = setup_est_provider(args).await?;
     let nad_store = setup_nad_store(&jit_lease_store, &audit_hmac_key).await?;
-    let runtime_nads = setup_runtime_nads(nad_store.clone(), declarative_config.as_deref()).await?;
+    let yaml = declarative_config.as_deref();
+    let cli = cli_nads(yaml.is_some(), &legacy_nad_secrets, &jit_legacy_nads);
+    let runtime_nads = setup_runtime_nads(nad_store.clone(), yaml, cli).await?;
 
     let policy_engine = build_initial_policy(args, &policy_path, declarative_config.as_deref())?;
     Ok(AppState {
@@ -1228,6 +1233,7 @@ async fn build_app_state(
 async fn setup_runtime_nads(
     store: Option<Arc<crate::nad_store::NadStore>>,
     declarative: Option<&ServerConfiguration>,
+    cli: Vec<crate::nad_reconciler::CliNad>,
 ) -> Result<Option<Arc<crate::nad_reconciler::RuntimeNadRegistry>>> {
     let Some(store) = store else {
         return Ok(None);
@@ -1238,6 +1244,7 @@ async fn setup_runtime_nads(
     let registry = crate::nad_reconciler::RuntimeNadRegistry::initialize(
         store,
         yaml_nads,
+        cli,
         PathBuf::from("/run/secrets/nads"),
     )
     .await
@@ -1253,6 +1260,28 @@ async fn setup_runtime_nads(
         active, "initial NAD reconciliation complete"
     );
     Ok(Some(Arc::new(registry)))
+}
+
+/// Legacy NADs that only the command line or the environment configures.
+///
+/// With YAML there are none: the secrets were then read from the YAML NADs, which
+/// the reconciler reads itself.
+fn cli_nads(
+    declarative: bool,
+    secrets: &LegacyNadSecrets,
+    identities: &JitLegacyNads,
+) -> Vec<crate::nad_reconciler::CliNad> {
+    if declarative {
+        return Vec::new();
+    }
+    secrets
+        .iter()
+        .map(|(address, secret)| crate::nad_reconciler::CliNad {
+            source_address: *address,
+            secret: secret.clone(),
+            identity: identities.get(address).cloned(),
+        })
+        .collect()
 }
 
 fn setup_nad_reconciliation_watcher(state: &AppState, handles: &mut Vec<JoinHandle<()>>) {
@@ -1487,13 +1516,7 @@ async fn setup_jit_lease_store(
     else {
         return Ok(None);
     };
-    if !args.api_enabled
-        || args.api_tls_cert.is_none()
-        || args.api_tls_key.is_none()
-        || args.api_client_ca.is_none()
-    {
-        bail!("JIT lease store requires the mTLS Management API to be fully configured");
-    }
+    validate_jit_prerequisites(args)?;
     aws_lc_rs::try_fips_mode()
         .map_err(|error| anyhow::anyhow!("AWS-LC FIPS self-test failed: {error}"))?;
     let password = zeroize::Zeroizing::new(
@@ -1518,6 +1541,25 @@ async fn setup_jit_lease_store(
     .map_err(|error| anyhow::anyhow!("initializing JIT lease store: {error}"))?;
     info!("authoritative JIT lease store enabled");
     Ok(Some(Arc::new(store)))
+}
+
+/// Check the options that the JIT lease store depends on or excludes.
+fn validate_jit_prerequisites(args: &Args) -> Result<()> {
+    if !args.api_enabled
+        || args.api_tls_cert.is_none()
+        || args.api_tls_key.is_none()
+        || args.api_client_ca.is_none()
+    {
+        bail!("JIT lease store requires the mTLS Management API to be fully configured");
+    }
+    // One secret for every source address cannot tell a managed NAD from another.
+    if args.secret.is_some() {
+        bail!(
+            "the JIT lease store cannot be used with a shared secret (--secret or \
+             TACACS_SECRET); give each legacy NAD its own secret"
+        );
+    }
+    Ok(())
 }
 
 type JitStorePaths = (String, PathBuf, PathBuf, PathBuf);
@@ -1672,6 +1714,47 @@ mod tests {
         let result = build_device_flow_config(&args, None);
         assert!(result.is_ok());
         assert!(result.unwrap().is_none());
+    }
+
+    #[test]
+    fn jit_store_excludes_a_shared_secret() {
+        let mut args = config::Args::try_parse_from([
+            "usg-tacacs",
+            "--api-enabled",
+            "--api-tls-cert=/c",
+            "--api-tls-key=/k",
+            "--api-client-ca=/ca",
+        ])
+        .unwrap();
+        args.secret = None;
+        validate_jit_prerequisites(&args).unwrap();
+        args.secret = Some("one-secret-for-all-nads".to_owned());
+        let error = validate_jit_prerequisites(&args).unwrap_err().to_string();
+        assert!(error.contains("shared secret"), "{error}");
+        assert!(!error.contains("one-secret"), "{error}");
+    }
+
+    #[test]
+    fn cli_nads_carry_their_identity_and_yaml_excludes_them() {
+        let managed: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        let other: std::net::IpAddr = "192.0.2.11".parse().unwrap();
+        let secret = Arc::new(vec![7_u8; 32]);
+        let secrets = Arc::new(std::collections::HashMap::from([
+            (managed, secret.clone()),
+            (other, secret),
+        ]));
+        let identity = crate::jit_lease::NadIdentity::parse("router-a.example.mil").unwrap();
+        let identities = Arc::new(std::collections::HashMap::from([(
+            managed,
+            identity.clone(),
+        )]));
+        let nads = cli_nads(false, &secrets, &identities);
+        assert_eq!(nads.len(), 2);
+        for nad in nads {
+            let expected = (nad.source_address == managed).then(|| identity.clone());
+            assert_eq!(nad.identity, expected);
+        }
+        assert!(cli_nads(true, &secrets, &identities).is_empty());
     }
 
     #[test]

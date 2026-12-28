@@ -81,6 +81,22 @@ change. Releases contain no prebuilt helpers; build them with
   could hold a connection slot.
 - The `tacacs-openssh` helpers now escape control characters and line breaks in
   log messages and command-line errors.
+- **Breaking configuration change:** the server no longer starts when a shared
+  secret (`--secret` or `TACACS_SECRET`) and the JIT lease store are both
+  configured. Give each legacy NAD its own secret and remove the shared one
+  before upgrading. With the JIT lease store, a legacy source without its own
+  active secret is always refused.
+- Legacy NADs from `--legacy-nad-secret`, `--legacy-nad-secrets-file`, and
+  `JIT_LEGACY_NADS` are now part of the active NAD list when the JIT lease store
+  is used without a YAML configuration. They take precedence over API-owned NADs
+  with the same name or address. If an API-owned NAD has the address of such a
+  NAD without a JIT identity, both are refused.
+- The management API listener now has the 10-second limit for the TLS handshake
+  and its own limit of `--max-connections-per-ip` connections per address.
+- Added a fixed limit of 10 seconds for writing each TACACS+ reply. The
+  connection closes when the limit is reached.
+- `tacacs-authkeys` now refuses keys that contain control characters or line
+  breaks.
 
 ## [0.83.0] - 2026-08-02
 
