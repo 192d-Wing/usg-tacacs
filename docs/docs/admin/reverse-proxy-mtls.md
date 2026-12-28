@@ -22,6 +22,23 @@ unchanged. Terminating and re-originating HTTPS destroys end-to-end client
 certificate authentication unless a separately designed cryptographic
 delegation protocol exists; ordinary forwarding headers are insufficient.
 
+## Source addresses and limits
+
+The management listener allows 50 concurrent connections from one source address
+by default (`--max-connections-per-ip`). It counts the address of the TCP
+connection, before the TLS handshake. If the load balancer replaces the client
+address with its own, all clients behind it share one count, JITPW included. When
+the count reaches the limit, the server refuses further connections from all of
+them.
+
+- Preserve the client source address if the load balancer can do so. The server
+  does not read the PROXY protocol or forwarding headers.
+- Otherwise restrict who can reach the load balancer, limit connections for each
+  client there, and keep the total for each management replica below the limit.
+- Do not let the load balancer keep idle connections open for reuse. The server
+  closes a connection after 30 seconds without a request, and takes no new request
+  after 120 seconds. See [Connection limits](management-api.md#connection-limits).
+
 ## Kubernetes
 
 - Expose only port 8443 for management.
@@ -41,6 +58,7 @@ delegation protocol exists; ordinary forwarding headers are insufficient.
 5. Ambiguous certificate identity fails closed.
 6. TLS below 1.3 fails.
 7. Requests remain correlated and audited through load balancing.
+8. The server log shows the client address, or the shared limit is planned for.
 
 If organizational ingress cannot provide TCP passthrough, expose the
 management Service through a controlled private network rather than weakening

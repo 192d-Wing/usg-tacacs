@@ -16,7 +16,8 @@ identity and audit invariants.
 - Set CPU, memory, process, and connection limits.
 - Use dedicated service accounts and default-deny NetworkPolicy.
 - Admit management traffic only from declared peers.
-- Preserve real source addresses for legacy NAD attribution.
+- Preserve real source addresses for legacy NAD attribution and for the
+  per-address connection limits, the one of the Management API included.
 
 ## Cryptography and trust
 
@@ -61,6 +62,8 @@ identity and audit invariants.
 ## Authentication
 
 - JIT-managed NADs fail closed and have no alternate backend.
+- Do not set a shared TACACS+ secret with the JIT store. The server does not start
+  with both.
 - Canonicalize EIDs to lowercase at trust boundaries.
 - Keep JIT TTL at or below 900 seconds.
 - Disable static credentials unless an approved lab/break-glass design needs
@@ -75,6 +78,7 @@ identity and audit invariants.
 - [ ] Legacy NADs have unique secrets and exact source mappings
 - [ ] TLS NADs have lab-verified RFC 9887 handshakes
 - [ ] YAML/API conflicts fail closed
+- [ ] TLS client allowlists contain no certificate of a retired NAD
 - [ ] JIT fallback tests fail as designed
 - [ ] Runtime database credentials cannot perform DDL or role administration
 - [ ] Unauthorized Pods cannot reach PostgreSQL

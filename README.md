@@ -220,7 +220,7 @@ Choose the guide for your role:
 - [Operator guide](./docs/docs/operator/index.md) — health, changes, upgrades,
   backup/recovery, monitoring, and production troubleshooting
 - [NAD lifecycle runbook](./docs/docs/operator/nad-lifecycle.md) — create,
-  reconcile, rotate, disable, and delete NADs
+  reconcile, rotate, and retire NADs
 - [Forensic incident response](./docs/docs/operator/incident-response.md) —
   evidence preservation, audit integrity, and key compromise
 - [User guide](./docs/docs/user/index.md) — CAC/JITPW access, `jit-ssh`,

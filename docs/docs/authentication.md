@@ -21,9 +21,12 @@ credentials when the lease store or verifier material is unavailable.
 This is distinct from user authentication:
 
 - A legacy NAD is identified by its preserved source address and unique
-  external shared secret.
+  external shared secret. With the JIT lease store, a source without its own
+  active secret is refused, and one shared secret for all NADs cannot be
+  configured.
 - An RFC 9887 NAD is authenticated by its validated client certificate and
-  configured certificate identity.
+  configured certificate identity. While an API-owned NAD is in conflict, its
+  certificate is refused, also if an allowlist contains the name.
 
 The server must establish NAD identity before accepting a user credential.
 

@@ -24,6 +24,9 @@ The certificate identity is mapped to typed RBAC subjects. A reverse proxy may
 use TCP passthrough; it must not replace certificate identity with an HTTP
 header.
 
+A TLS handshake must be complete after 10 seconds. Further limits are in
+[Connection limits](admin/management-api.md#connection-limits).
+
 ## TACACS-over-TLS listener
 
 ```yaml
@@ -40,6 +43,8 @@ spec:
 
 Each TLS NAD is declared with certificate identities. Validate the full chain,
 extended key usage, validity period, device identity, and revocation design.
+Declare every name in the certificate, the common name included; see
+[NAD lifecycle](operator/nad-lifecycle.md#create-a-yaml-owned-nad).
 
 This listener closes a connection whose TLS handshake is not complete after 10
 seconds. The limit is fixed and does not affect established connections.
@@ -120,7 +125,8 @@ maintenance window:
 7. Test a login from each host before you close the window.
 
 A rollback needs the same coordination. The legacy listener and the management
-listener are not affected.
+listener are not affected by the flag. If you use the JIT lease store, also follow
+[its upgrade steps](admin/jit-leases.md#upgrading-from-0830-or-earlier).
 
 ## Legacy is not TLS
 

@@ -182,9 +182,9 @@ See [SECURITY_CONTROLS.md](SECURITY_CONTROLS.md) for comprehensive NIST control 
 
 **Required for Production**:
 - Enable TLS 1.3 on TCP/300 (`--listen-tls`)
-- Configure client certificate allowlists (CN or SAN)
-- Use strong TACACS+ shared secrets (min 8 chars) for legacy support
-- Enable session limits (`--max-connections-per-ip`)
+- Configure client certificate allowlists (CN or SAN), and remove the entry when a device is retired
+- Give each legacy NAD its own strong secret (min 8 chars). Releases after 0.83.0 do not start with one shared secret and the JIT lease store together
+- Enable session limits (`--max-connections-per-ip`). In releases after 0.83.0 the option also limits the Management API, with separate counts
 
 **Recommended**:
 - Use LDAPS for authentication (not plain LDAP)

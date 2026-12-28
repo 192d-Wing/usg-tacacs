@@ -9,7 +9,9 @@
 > The entries about `TAC_PLUS_UNENCRYPTED_FLAG`, MD5 obfuscation, the TLS
 > handshake limit and the TLS client (AU-2, AU-3, AU-12, SC-5, SC-8, SC-13,
 > SC-23, SI-10, SI-11) were checked against the code after 0.83.0 on 2026-12-27.
-> The rest was not checked again.
+> The entries AC-10, AC-12, CM-6, IA-3, IA-5, SC-5 and SC-12 were changed for the
+> JIT lease store, the NAD registry and the connection limits on 2026-12-28; only
+> the statements that name a test were checked. The rest was not checked again.
 
 **Document Version:** 1.0
 **Date:** 2026-01-07
@@ -134,6 +136,8 @@ This document maps the security controls implemented in **usg-tacacs** (a produc
 | **Configuration** | `--max-connections-per-ip` (default: 50) |
 
 **Evidence:**
+- The management listener has the same limit with its own counts. A connection keeps its place until it ends (test
+  `management_connection_that_sends_nothing_is_closed_and_frees_its_slot`). Clients behind one source address share a limit
 - Connection guard automatically releases on drop
 - Atomic counter prevents race conditions
 - Excess connections rejected with logging
@@ -150,6 +154,9 @@ This document maps the security controls implemented in **usg-tacacs** (a produc
 | **Configuration** | `--single-connect-idle-timeout-secs` (default: 300), `--keepalive-activity-timeout-secs` (default: 120) |
 
 **Evidence:**
+- Management API: a connection closes after 30 seconds without a complete request head and takes no request after
+  120 seconds; both limits are constants (tests `management_request_head_has_a_time_limit`,
+  `management_connection_stays_open_between_requests`)
 - Sessions terminated after idle period
 - Keepalive packets supported for long-lived connections
 - Graceful connection draining during shutdown
@@ -351,12 +358,18 @@ log or its deletion.
 | Aspect | Implementation |
 |--------|----------------|
 | **Control** | The organization establishes mandatory configuration settings |
-| **Implementation** | Secure defaults; required parameter validation |
-| **Code Location** | `crates/tacacs-server/src/config.rs` |
+| **Implementation** | Secure defaults; required parameter validation; refusal to start with conflicting options |
+| **Code Location** | `crates/tacacs-server/src/config.rs`, `crates/tacacs-server/src/main.rs` (`validate_jit_prerequisites`) |
+
+**Evidence:**
+- The server does not start with the JIT lease store and a shared secret, in any role (tests
+  `startup_refuses_a_shared_secret_with_the_jit_store_in_every_role`, `jit_store_excludes_a_shared_secret`)
+- The JIT lease store needs the Management API with mTLS in the management role and without YAML (test
+  `jit_store_requires_the_management_api_where_leases_are_issued`)
 
 **Secure Defaults:**
-- TLS 1.3 mandatory (no fallback)
-- mTLS required for all connections
+- TLS 1.3 mandatory on the TLS and management listeners (no fallback)
+- mTLS required on the TLS and management listeners; the legacy listener on TCP/49 has no TLS
 - Static credentials disabled by default
 - Minimum secret length enforced (8 bytes)
 - Reasonable timeout defaults
@@ -387,12 +400,19 @@ log or its deletion.
 | Aspect | Implementation |
 |--------|----------------|
 | **Control** | The system uniquely identifies and authenticates devices |
-| **Implementation** | Mutual TLS with certificate validation; certificate allowlists |
-| **Code Location** | `crates/tacacs-server/src/tls.rs`, `crates/tacacs-server/src/server.rs` |
-| **Configuration** | `--cn-allowlist`, `--san-allowlist`, `--client-ca` |
+| **Implementation** | TLS listener: mutual TLS with certificate validation, NAD registry, certificate allowlists. Legacy listener: source address and per-NAD secret, which is weaker than a certificate |
+| **Code Location** | `crates/tacacs-server/src/tls.rs`, `crates/tacacs-server/src/server.rs`, `crates/tacacs-server/src/nad_reconciler.rs` |
+| **Configuration** | `spec.nads`, Management API, `--tls-allowed-client-cn`, `--tls-allowed-client-san`, `--client-ca` |
 
 **Evidence:**
-- mTLS required for all connections
+- mTLS required on the TLS and management listeners
+- With the JIT lease store, a legacy source without its own active secret is refused (tests
+  `jit_e2e_shared_secret_never_replaces_a_missing_nad_secret`,
+  `jit_e2e_unknown_source_is_refused_while_another_nad_is_active`)
+- The certificate of an API-owned NAD is refused once the NAD is deleted or in conflict (test
+  `jit_e2e_tls_nad_is_refused_once_its_record_is_not_active`). In conflict this also holds for an allowlisted
+  name (test `jit_e2e_allowlisted_tls_nad_is_refused_while_its_record_is_in_conflict`). After a deletion, an
+  allowlist entry that the operator keeps admits the certificate again
 - Certificate Common Name (CN) allowlist
 - Subject Alternative Name (SAN) allowlist (DNS, IP, URI)
 - WebPkiClientVerifier for chain validation
@@ -428,6 +448,8 @@ log or its deletion.
 - **Secret Validation:** Minimum 8 bytes, must differ from TLS PSK
 - **Certificate Rotation:** Integration with OpenBao/Vault for PKI
 - **No Plaintext Storage:** Argon2 hashes stored, not passwords
+- **Per-NAD Secrets in the NAD Registry:** Debug output is redacted, and two secrets are compared in constant time
+  (`NadSecret` in `nad_reconciler.rs`; tests `debug_output_shows_no_secret`, `secrets_are_equal_only_with_the_same_bytes`)
 
 ---
 
@@ -478,9 +500,9 @@ log or its deletion.
 | Aspect | Implementation |
 |--------|----------------|
 | **Control** | The system limits the effects of denial of service events |
-| **Implementation** | TACACS-over-TLS listener: fixed limits on the TLS handshake and on the refusal of a packet |
-| **Code Location** | `crates/tacacs-server/src/server.rs` (`accept_tls`, `refuse_unflagged_packet`) |
-| **Configuration** | None; the limits are constants |
+| **Implementation** | TACACS-over-TLS listener: fixed limits on the TLS handshake and on the refusal of a packet. Both TACACS+ listeners: fixed limit on each reply. Management listener: fixed limits on the handshake, the request and the connection, and a limit for each source address |
+| **Code Location** | `crates/tacacs-server/src/server.rs` (`accept_tls`, `refuse_unflagged_packet`, `send_reply`), `crates/tacacs-server/src/api/mod.rs` (`handle_tls_connection`, `serve_tls_api_connection`) |
+| **Configuration** | `--max-connections-per-ip`; the time limits are constants |
 
 **Evidence:**
 - A handshake that is not complete after 10 seconds is closed, and its place in
@@ -492,6 +514,15 @@ log or its deletion.
 - Reply, close and discarded input of a refusal share a 2-second limit, and at
   most 65,535 bytes are discarded (tests `tls_refusal_does_not_wait_for_the_body`,
   `tls_refusal_discards_a_limited_amount`)
+- A reply that the peer does not take within 10 seconds ends the connection
+  (tests `peer_that_does_not_read_is_dropped`, `error_reply_has_the_same_limit`)
+- Management listener: 10 seconds for the handshake, 30 seconds for a request
+  head, 30 seconds for the body and processing, 120 seconds for the connection
+  and 60 more for its last request (tests `management_handshake_has_a_time_limit`,
+  `management_request_head_has_a_time_limit`, `management_request_body_has_a_time_limit`,
+  `management_response_that_is_not_read_has_a_time_limit`)
+- Limit of this control: connections are counted by source address, so clients
+  behind a proxy that hides their addresses share one limit
 
 ---
 
@@ -539,7 +570,7 @@ log or its deletion.
 | **Control** | The organization establishes and manages cryptographic keys |
 | **Implementation** | TLS certificate management; shared secret configuration; Vault/OpenBao integration |
 | **Code Location** | `crates/tacacs-secrets/src/`, `crates/tacacs-server/src/tls.rs` |
-| **Configuration** | `--server-cert`, `--server-key`, `--secret`, per-NAD secrets |
+| **Configuration** | `--server-cert`, `--server-key`, per-NAD secrets; `--secret` only without the JIT lease store |
 
 **Evidence:**
 - PKI certificates for TLS
@@ -907,6 +938,7 @@ Inline comments mark specific control implementations:
 |---------|------|--------|---------|
 | 1.0 | 2026-01-07 | Generated | Initial NIST mapping |
 | 1.1 | 2026-01-07 | Generated | Added code-level NIST control comments |
+| 1.2 | 2026-12-28 | Documentation review | AC-10, AC-12, CM-6, IA-3, IA-5, SC-5, SC-12: JIT lease store, NAD registry, connection limits |
 
 ---
 
