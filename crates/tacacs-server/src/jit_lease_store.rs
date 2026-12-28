@@ -834,10 +834,10 @@ pub(crate) mod tests {
     async fn jit_e2e_tls_nad_binding_revocation_and_forbidden_fallback(pool: PgPool) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let store = test_store(pool);
-        let created = store
-            .create(test_input("tls-e2e-key-0001", 0x41))
-            .await
-            .unwrap();
+        let password = uuid::Uuid::new_v4().simple().to_string();
+        let mut input = test_input("tls-e2e-key-0001", 0);
+        input.password = Zeroizing::new(password.clone().into_bytes());
+        let created = store.create(input).await.unwrap();
         let lease = match created {
             CreateLeaseOutcome::Created(value) => value,
             CreateLeaseOutcome::Replay(_) => panic!("first request must create a lease"),
@@ -871,10 +871,17 @@ pub(crate) mod tests {
         let address: SocketAddr = reservation.local_addr().unwrap();
         drop(reservation);
         let acceptor = tls_acceptor(&server_cert, &server_key, &ca_path, &[]).unwrap();
+        // The static account has the password of the lease, so a login that fell
+        // back to it would succeed and fail this test.
+        let mut auth_context = test_auth_context(store.clone());
+        Arc::get_mut(&mut auth_context.credentials)
+            .unwrap()
+            .plain
+            .insert("alex.q.example1.mil".to_owned(), password.clone());
         let server = tokio::spawn(serve_tls(
             address,
             Arc::new(RwLock::new(acceptor)),
-            test_auth_context(store.clone()),
+            auth_context,
             test_connection_config(),
             TlsIdentityConfig {
                 allowed_cn: Vec::new(),
@@ -906,7 +913,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(matches!(
             router_a
-                .authenticate_pap("alex.q.example1.mil", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .authenticate_pap("alex.q.example1.mil", &password)
                 .await
                 .unwrap(),
             AuthenResult::Pass { .. }
@@ -921,7 +928,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(matches!(
             router_b
-                .authenticate_pap("alex.q.example1.mil", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .authenticate_pap("alex.q.example1.mil", &password)
                 .await
                 .unwrap(),
             AuthenResult::Fail { .. }
@@ -937,7 +944,7 @@ pub(crate) mod tests {
         .unwrap();
         assert!(matches!(
             router_a
-                .authenticate_pap("alex.q.example1.mil", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+                .authenticate_pap("alex.q.example1.mil", &password)
                 .await
                 .unwrap(),
             AuthenResult::Fail { .. }

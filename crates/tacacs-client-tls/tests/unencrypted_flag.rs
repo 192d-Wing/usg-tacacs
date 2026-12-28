@@ -2,8 +2,9 @@
 //! The client against a scripted TLS server: `TAC_PLUS_UNENCRYPTED_FLAG` on every
 //! packet (RFC 9887 §4), and what happens to a reply that does not fit.
 
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -18,6 +19,10 @@ use usg_tacacs_proto::header::{read_header, write_header};
 use usg_tacacs_proto::{FLAG_UNENCRYPTED, Header, TYPE_ACCT, TYPE_AUTHEN, TYPE_AUTHOR, VERSION};
 
 const WAIT: Duration = Duration::from_secs(5);
+
+/// A new value for each run. The scripted server does not check it.
+static PASSWORD: LazyLock<String> =
+    LazyLock::new(|| RandomState::new().build_hasher().finish().to_string());
 
 /// What the server saw: request headers, and the connections that came after the
 /// first one ended.
@@ -114,7 +119,7 @@ async fn finish(server: JoinHandle<Seen>) -> Seen {
 async fn every_request_has_the_flag_and_replies_are_parsed() {
     let (mut client, server) = serve(|request| Some(good_reply(request))).await;
 
-    let pap = client.authenticate_pap("alice", "pw").await.unwrap();
+    let pap = client.authenticate_pap("alice", &PASSWORD).await.unwrap();
     assert!(matches!(pap, AuthenResult::Pass { server_msg } if server_msg == "ok"));
     let (mut session, start) = client.authenticate_ascii_start("alice").await.unwrap();
     assert!(matches!(start, AuthenResult::Pass { .. }));
@@ -158,9 +163,15 @@ async fn pass_reply_without_the_flag_ends_the_connection() {
     })
     .await;
 
-    let err = client.authenticate_pap("alice", "pw").await.unwrap_err();
+    let err = client
+        .authenticate_pap("alice", &PASSWORD)
+        .await
+        .unwrap_err();
     assert!(err.downcast_ref::<UnencryptedFlagMissing>().is_some());
-    let err = client.authenticate_pap("alice", "pw").await.unwrap_err();
+    let err = client
+        .authenticate_pap("alice", &PASSWORD)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("connection is closed"));
 
     // The client is still alive here, so the server saw a real close.
@@ -233,8 +244,8 @@ async fn reply_that_does_not_fit_the_request_ends_the_connection() {
             Some((header, body))
         })
         .await;
-        assert!(client.authenticate_pap("alice", "pw").await.is_err());
-        assert!(client.authenticate_pap("alice", "pw").await.is_err());
+        assert!(client.authenticate_pap("alice", &PASSWORD).await.is_err());
+        assert!(client.authenticate_pap("alice", &PASSWORD).await.is_err());
         assert_eq!(finish(server).await.requests.len(), 1);
     }
 }
@@ -252,7 +263,7 @@ async fn malformed_reply_bodies_end_the_connection() {
         })
         .await;
         let failed = match packet_type {
-            TYPE_AUTHEN => client.authenticate_pap("alice", "pw").await.is_err(),
+            TYPE_AUTHEN => client.authenticate_pap("alice", &PASSWORD).await.is_err(),
             TYPE_AUTHOR => client
                 .authorize_command("alice", "show", &[])
                 .await
@@ -263,7 +274,10 @@ async fn malformed_reply_bodies_end_the_connection() {
                 .is_err(),
         };
         assert!(failed);
-        let err = client.authenticate_pap("alice", "pw").await.unwrap_err();
+        let err = client
+            .authenticate_pap("alice", &PASSWORD)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("connection is closed"));
         assert_eq!(finish(server).await.requests.len(), 1);
     }
@@ -277,7 +291,7 @@ async fn over_long_input_is_never_sent() {
     let long = "x".repeat(256);
     let args = vec!["x"; 254];
 
-    assert!(client.authenticate_pap(&long, "pw").await.is_err());
+    assert!(client.authenticate_pap(&long, &PASSWORD).await.is_err());
     assert!(client.authenticate_pap("alice", &long).await.is_err());
     assert!(client.authenticate_enable("alice", &long, 1).await.is_err());
     // The CHAP ID takes one byte of the field.
@@ -336,10 +350,13 @@ async fn exchange_ends_at_its_time_limit() {
     let (mut client, server) = serve(|_| None).await;
     client.set_exchange_timeout(Duration::from_millis(100));
 
-    let login = timeout(WAIT, client.authenticate_pap("alice", "pw"));
+    let login = timeout(WAIT, client.authenticate_pap("alice", &PASSWORD));
     let err = login.await.expect("no time limit").unwrap_err();
     assert!(format!("{err:#}").contains("time limit"));
-    let err = client.authenticate_pap("alice", "pw").await.unwrap_err();
+    let err = client
+        .authenticate_pap("alice", &PASSWORD)
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("connection is closed"));
     // The client is still alive here, so it closed the connection itself.
     assert_eq!(finish(server).await.requests.len(), 1);
@@ -353,11 +370,11 @@ async fn abandoned_exchange_leaves_the_client_unusable() {
 
     let abandoned = timeout(
         Duration::from_millis(100),
-        client.authenticate_pap("alice", "pw"),
+        client.authenticate_pap("alice", &PASSWORD),
     )
     .await;
     assert!(abandoned.is_err());
-    let next = timeout(WAIT, client.authenticate_pap("bob", "pw")).await;
+    let next = timeout(WAIT, client.authenticate_pap("bob", &PASSWORD)).await;
     let err = next.expect("the client waits for a reply").unwrap_err();
     assert!(err.to_string().contains("connection is closed"));
 

@@ -256,6 +256,12 @@ mod support;
 mod tests {
     use super::support::{Behaviour, LIMIT, scripted_server};
     use super::*;
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    use std::sync::LazyLock;
+
+    /// A new value for each run. The scripted server does not check it.
+    static PASSWORD: LazyLock<String> =
+        LazyLock::new(|| RandomState::new().build_hasher().finish().to_string());
 
     #[test]
     fn exit_codes_are_correct() {
@@ -292,7 +298,7 @@ mod tests {
             (Behaviour::SilentAfterFirstReply, true),
         ] {
             let (config, _server) = scripted_server(behaviour).await;
-            let login = tokio::time::timeout(LIMIT, log_in(&config, "alice", "pw", authorize));
+            let login = tokio::time::timeout(LIMIT, log_in(&config, "alice", &PASSWORD, authorize));
             let err = login.await.expect("no time limit").unwrap_err();
             assert!(format!("{err:#}").contains("time limit"), "{err:#}");
             assert_eq!(exit_code_for_error(&err), exit_codes::PAM_AUTHINFO_UNAVAIL);
@@ -303,7 +309,7 @@ mod tests {
     #[tokio::test]
     async fn pass_without_authorization_logs_in() {
         let (config, _server) = scripted_server(Behaviour::SilentAfterFirstReply).await;
-        assert!(log_in(&config, "alice", "pw", false).await.unwrap());
+        assert!(log_in(&config, "alice", &PASSWORD, false).await.unwrap());
     }
     /// The limit is for each step. A server that needs most of it every time still
     /// logs the user in, although the whole run takes longer than one limit.
@@ -313,7 +319,7 @@ mod tests {
         let (mut config, _server) = scripted_server(Behaviour::Slow(delay)).await;
         config.timeout_secs = 3;
         let start = std::time::Instant::now();
-        assert!(log_in(&config, "alice", "pw", true).await.unwrap());
+        assert!(log_in(&config, "alice", &PASSWORD, true).await.unwrap());
         assert!(start.elapsed() > config.timeout().unwrap());
     }
 
@@ -321,7 +327,7 @@ mod tests {
     #[tokio::test]
     async fn over_long_input_denies() {
         let long = "x".repeat(256);
-        for (user, password) in [("alice", long.as_str()), (&long, "pw")] {
+        for (user, password) in [("alice", long.as_str()), (&long, PASSWORD.as_str())] {
             let (config, _server) =
                 scripted_server(Behaviour::Slow(std::time::Duration::ZERO)).await;
             let login = log_in(&config, user, password, false).await;

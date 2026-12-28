@@ -45,7 +45,8 @@ use usg_tacacs_proto::{
 /// Longer than the server's limit of 2 s for a refusal.
 const WAIT: Duration = Duration::from_secs(4);
 const USER: &str = "qa.tester1.mil";
-const PASSWORD: &str = "correct-horse-battery";
+/// A new value for each run.
+static PASSWORD: LazyLock<String> = LazyLock::new(|| uuid::Uuid::new_v4().simple().to_string());
 const REFUSED: &str = "TAC_PLUS_UNENCRYPTED_FLAG is required over TLS";
 const LEGACY_SECRET: &[u8] = b"legacy-qa-shared-secret";
 
@@ -107,7 +108,7 @@ fn acct_request() -> Vec<u8> {
 /// Each request type with its body and its status values for success and ERROR.
 fn requests() -> [(u8, Vec<u8>, u8, u8); 3] {
     [
-        (AUTHEN, authen_start(2, PASSWORD), 0x01, 0x07),
+        (AUTHEN, authen_start(2, &PASSWORD), 0x01, 0x07),
         (AUTHOR, author_request(), 0x01, 0x11),
         (ACCT, acct_request(), 0x01, 0x02),
     ]
@@ -394,7 +395,7 @@ async fn tls_handshake_has_a_time_limit() {
 
     // Only one slot exists, so this login needs it back.
     let mut stream = lab.connect().await;
-    let login = packet(AUTHEN, 1, FLAGGED, &authen_start(2, PASSWORD));
+    let login = packet(AUTHEN, 1, FLAGGED, &authen_start(2, &PASSWORD));
     send(&mut stream, &login).await;
     assert_eq!(status(AUTHEN, &reply(&mut stream).await.1), 0x01);
     drop(silent);
@@ -452,7 +453,7 @@ async fn tls_slow_handshake_and_login_succeed() {
     }
 
     skip(Duration::from_secs(20)).await;
-    let login = packet(AUTHEN, 1, FLAGGED, &authen_start(2, PASSWORD));
+    let login = packet(AUTHEN, 1, FLAGGED, &authen_start(2, &PASSWORD));
     send(&mut stream, &login).await;
     assert_eq!(status(AUTHEN, &reply(&mut stream).await.1), 0x01);
 }
@@ -488,7 +489,7 @@ async fn tls_client_library_is_served_for_every_packet_type() {
         .await
         .unwrap();
 
-    let login = client.authenticate_pap(USER, PASSWORD).await.unwrap();
+    let login = client.authenticate_pap(USER, &PASSWORD).await.unwrap();
     assert!(matches!(login, AuthenResult::Pass { .. }));
     let command = client.authorize_command(USER, "show", &["version"]).await;
     assert!(matches!(command.unwrap(), AuthorResult::PassAdd { .. }));
@@ -505,7 +506,7 @@ async fn tls_refusal_is_audited_without_peer_data() {
 
     // Control: the capture sees the user of a request that is served.
     let mut stream = lab.connect().await;
-    let login = authen_start(2, PASSWORD);
+    let login = authen_start(2, &PASSWORD);
     send(&mut stream, &packet(AUTHEN, 1, FLAGGED, &login)).await;
     reply(&mut stream).await;
     drop(stream);
@@ -518,7 +519,14 @@ async fn tls_refusal_is_audited_without_peer_data() {
         lab.answer(&packet(packet_type, 1, 0, &body)).await;
         lab.wait_until_closed().await;
         let text = log.take();
-        for private in [USER, PASSWORD, "tty0", "192.0.2.7", "task_id", "cmd=show"] {
+        for private in [
+            USER,
+            PASSWORD.as_str(),
+            "tty0",
+            "192.0.2.7",
+            "task_id",
+            "cmd=show",
+        ] {
             assert!(!text.contains(private), "{private} in {text}");
         }
         let records = audit_records(&text);
@@ -555,7 +563,7 @@ async fn tls_flag_lost_in_ascii_login_gets_error() {
         assert_eq!(head[..4], [0xC0, AUTHEN, 2, FLAGGED]);
         assert_eq!(status(AUTHEN, &body), 0x05, "GETPASS expected");
 
-        let password = packet(AUTHEN, 3, flags, &authen_continue(PASSWORD));
+        let password = packet(AUTHEN, 3, flags, &authen_continue(&PASSWORD));
         send(&mut stream, &password).await;
         if passes {
             let (head, body) = reply(&mut stream).await;
@@ -577,7 +585,7 @@ async fn tls_violation_ends_single_connect_connection() {
     let both = FLAGGED | SINGLE;
     let author = author_request();
 
-    let login = authen_start(2, PASSWORD);
+    let login = authen_start(2, &PASSWORD);
     send(&mut stream, &packet(AUTHEN, 1, both, &login)).await;
     let (head, body) = reply(&mut stream).await;
     assert_eq!((head[3], status(AUTHEN, &body)), (both, 0x01));
@@ -600,7 +608,7 @@ async fn tls_violation_ends_single_connect_connection() {
 #[tokio::test]
 async fn tls_refusal_fits_the_header_of_the_request() {
     let lab = TlsLab::start(auth_context());
-    let body = authen_start(2, PASSWORD);
+    let body = authen_start(2, &PASSWORD);
     let length = body.len() as u32;
     for (version, seq_no) in [(0xC0, 0), (0xC0, 2), (0xC0, 254), (0xC0, 255), (0xD0, 1)] {
         let mut bytes = header(version, AUTHEN, seq_no, 0, length);
@@ -817,7 +825,7 @@ async fn legacy_flag_is_refused_without_a_reply() {
 async fn legacy_clear_body_without_the_flag_is_not_served() {
     let lab = LegacyLab::start(Some(Ipv4Addr::LOCALHOST.into()), None);
     let mut stream = lab.connect().await;
-    let clear = packet(AUTHEN, 1, 0, &authen_start(2, PASSWORD));
+    let clear = packet(AUTHEN, 1, 0, &authen_start(2, &PASSWORD));
     send_refused(&mut stream, &clear).await;
     assert!(bytes_until_close(&mut stream).await.is_empty());
 }
