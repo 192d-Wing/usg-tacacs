@@ -87,6 +87,7 @@ use crate::icam::{IcamAuthResult, IcamConfig, icam_authenticate};
 use crate::icam_device::{DeviceFlowConfig, icam_device_auth_start, icam_device_format_prompt};
 use crate::jit_lease::NadIdentity;
 use crate::jit_lease_store::{JitLeaseStore, JitNadAuthenticator};
+use crate::nad_reconciler::{NadSecret, RuntimeNadSnapshot};
 use crate::policy::enforce_server_msg;
 use crate::session::{SingleConnectState, TaskIdTracker};
 use crate::session_registry::SessionRegistry;
@@ -236,12 +237,22 @@ impl ConnLimiter {
         })
     }
 
+    /// Free one slot of the given IP, and forget the IP with its last slot.
+    ///
+    /// # NIST Controls
+    ///
+    /// | Control | Name | Implementation |
+    /// |---------|------|----------------|
+    /// | SC-5 | Denial of Service Protection | The map holds connected addresses only |
     async fn release(&self, ip: IpAddr) {
         let mut map = self.counts.lock().await;
-        if let Some(v) = map.get_mut(&ip)
-            && *v > 0
-        {
-            *v -= 1;
+        // Without a limit there is no entry.
+        let Some(count) = map.get_mut(&ip) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(&ip);
         }
     }
 }
@@ -331,7 +342,7 @@ pub(crate) struct AuthContext {
     /// Fallback secret of the legacy listener for sources without their own one.
     /// Read only when a legacy connection is accepted; the transport of a
     /// connection never depends on it.
-    pub secret: Option<Arc<Vec<u8>>>,
+    pub secret: Option<Arc<NadSecret>>,
     /// Static credentials for PAP/CHAP authentication
     pub credentials: Arc<StaticCreds>,
     /// LDAP configuration for external authentication
@@ -351,8 +362,6 @@ pub(crate) struct AuthContext {
     pub jit_lease_store: Option<Arc<JitLeaseStore>>,
     /// Certificate identities that must use JIT authentication exclusively.
     pub jit_managed_nads: Arc<HashSet<String>>,
-    /// Atomically replaceable reconciled NAD runtime state.
-    pub runtime_nads: Option<Arc<crate::nad_reconciler::RuntimeNadRegistry>>,
     /// Trusted NAD identity selected from the authenticated client certificate.
     pub jit_nad_identity: Option<NadIdentity>,
 }
@@ -450,28 +459,39 @@ fn extract_cert_names(x509: &X509) -> Vec<String> {
     names
 }
 
-/// Check if any certificate name matches allowlists.
+/// Check a certificate against the active NADs and the allowlists.
+///
+/// An API NAD that is not active, for example in conflict, is still meant to be
+/// managed. Its certificate is refused, also when an allowlist contains the name.
 ///
 /// # NIST Controls
 ///
 /// | Control | Name | Implementation |
 /// |---------|------|----------------|
+/// | IA-3 | Device Identification | Refuses the certificate of a NAD that is not active |
 /// | SC-23 | Session Authenticity | Enforce only authorized devices can connect |
 fn check_cert_names_allowed(
     names: &[String],
     allowed_cn: &[String],
     allowed_san: &[String],
-    runtime_nads: Option<&crate::nad_reconciler::RuntimeNadRegistry>,
+    active_nads: Option<&RuntimeNadSnapshot>,
 ) -> Result<()> {
     let static_match = names
         .iter()
         .any(|n| allowed_cn.iter().any(|a| a == n) || allowed_san.iter().any(|a| a == n));
-    let runtime_match = runtime_nads.is_some_and(|registry| {
-        let snapshot = registry.snapshot();
+    let runtime_match = active_nads.is_some_and(|snapshot| {
         names
             .iter()
             .any(|name| snapshot.tls_identities.contains_key(name))
     });
+    let inactive_match = active_nads.is_some_and(|snapshot| {
+        names
+            .iter()
+            .any(|name| snapshot.inactive_certificates.contains(name))
+    });
+    if inactive_match && !runtime_match {
+        anyhow::bail!("client certificate belongs to a NAD that is not active: {names:?}");
+    }
 
     if static_match || runtime_match {
         Ok(())
@@ -497,23 +517,30 @@ fn enforce_client_cert_policy(
     peer: &SocketAddr,
     allowed_cn: &[String],
     allowed_san: &[String],
-    runtime_nads: Option<&crate::nad_reconciler::RuntimeNadRegistry>,
+    active_nads: Option<&RuntimeNadSnapshot>,
 ) -> Result<Vec<String>> {
     let x509 = extract_cert_from_tls_stream(stream, peer)?;
     let names = extract_cert_names(&x509);
-    if !allowed_cn.is_empty() || !allowed_san.is_empty() || runtime_nads.is_some() {
-        check_cert_names_allowed(&names, allowed_cn, allowed_san, runtime_nads)?;
+    if !allowed_cn.is_empty() || !allowed_san.is_empty() || active_nads.is_some() {
+        check_cert_names_allowed(&names, allowed_cn, allowed_san, active_nads)?;
     }
     Ok(names)
 }
 
-fn auth_ctx_with_nad_identity(base: AuthContext, cert_names: &[String]) -> Result<AuthContext> {
-    let runtime_snapshot = base
-        .runtime_nads
-        .as_ref()
-        .map(|registry| registry.snapshot());
-    let runtime_identity = runtime_snapshot
-        .as_ref()
+/// Build the `AuthContext` of one TLS peer. `active_nads` must be the snapshot that
+/// admitted the certificate.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | NAD identity from the client certificate only |
+fn auth_ctx_with_nad_identity(
+    base: AuthContext,
+    cert_names: &[String],
+    active_nads: Option<&RuntimeNadSnapshot>,
+) -> Result<AuthContext> {
+    let runtime_identity = active_nads
         .map(|snapshot| select_reconciled_nad_identity(cert_names, &snapshot.tls_identities))
         .transpose()?
         .flatten();
@@ -1339,12 +1366,18 @@ async fn serve_tls_connection(
             return;
         }
     };
+    // One snapshot for both steps: a refresh between them could take the identity
+    // away from a certificate that is already admitted.
+    let snapshot = tls_identity
+        .runtime_nads
+        .as_ref()
+        .map(|nads| nads.snapshot());
     let cert_names = match enforce_client_cert_policy(
         &stream,
         &peer_addr,
         &tls_identity.allowed_cn,
         &tls_identity.allowed_san,
-        tls_identity.runtime_nads.as_deref(),
+        snapshot.as_deref(),
     ) {
         Ok(names) => names,
         Err(err) => {
@@ -1352,7 +1385,7 @@ async fn serve_tls_connection(
             return;
         }
     };
-    let auth_ctx = match auth_ctx_with_nad_identity(auth_ctx, &cert_names) {
+    let auth_ctx = match auth_ctx_with_nad_identity(auth_ctx, &cert_names, snapshot.as_deref()) {
         Ok(context) => context,
         Err(err) => {
             warn!(error = %err, peer = %peer_addr, "ambiguous JIT NAD identity");
@@ -1397,7 +1430,7 @@ fn auth_ctx_with_legacy_nad(
 /// Where the legacy listener finds the secret and identity of a source address.
 #[derive(Clone)]
 struct LegacyNadSources {
-    secrets: Arc<HashMap<IpAddr, Arc<Vec<u8>>>>,
+    secrets: Arc<HashMap<IpAddr, Arc<NadSecret>>>,
     jit_identities: Arc<HashMap<IpAddr, NadIdentity>>,
     /// Reconciled state; when set, it replaces both maps above.
     runtime_nads: Option<Arc<crate::nad_reconciler::RuntimeNadRegistry>>,
@@ -1418,8 +1451,8 @@ impl LegacyNadSources {
     fn lookup(
         &self,
         source: IpAddr,
-        fallback: Option<&Arc<Vec<u8>>>,
-    ) -> (Option<Arc<Vec<u8>>>, Option<NadIdentity>) {
+        fallback: Option<&Arc<NadSecret>>,
+    ) -> (Option<Arc<NadSecret>>, Option<NadIdentity>) {
         let source = normalize_ip(source);
         if let Some(registry) = &self.runtime_nads {
             let active = registry.snapshot();
@@ -1449,7 +1482,7 @@ pub async fn serve_legacy(
     addr: SocketAddr,
     auth_ctx: AuthContext,
     conn_cfg: ConnectionConfig,
-    nad_secrets: Arc<HashMap<IpAddr, Arc<Vec<u8>>>>,
+    nad_secrets: Arc<HashMap<IpAddr, Arc<NadSecret>>>,
     jit_legacy_nads: Arc<HashMap<IpAddr, NadIdentity>>,
     runtime_nads: Option<Arc<crate::nad_reconciler::RuntimeNadRegistry>>,
     registry: Arc<SessionRegistry>,
@@ -1750,8 +1783,9 @@ async fn send_reply(write: impl Future<Output = Result<()>>) -> Result<()> {
 
 /// Send a reply after which the connection closes in any case, and log a failure.
 ///
-/// For ERROR replies only: the request is refused and audited before, so nothing
-/// else depends on them.
+/// For ERROR replies only: the request is refused in any case, so nothing else depends
+/// on them. This function records only the failure to send; the refusal itself is for
+/// the caller to audit or log.
 async fn try_send_reply(write: impl Future<Output = Result<()>>) {
     if let Err(err) = send_reply(write).await {
         debug!(error = %format_args!("{err:#}"), "reply not sent");
@@ -2624,6 +2658,38 @@ fn build_acct_response_from_validation(
     }
 }
 
+/// Handle single-connect validation error for accounting.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-23 | Session Authenticity | Closes a connection that breaks its single-connect binding |
+async fn handle_acct_single_connect_error<S>(
+    stream: &mut S,
+    request: &AccountingRequest,
+    transport: Transport<'_>,
+    err_msg: String,
+) -> Result<LoopControl>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let response = AccountingResponse {
+        status: ACCT_STATUS_ERROR,
+        server_msg: err_msg,
+        data: String::new(),
+        args: Vec::new(),
+    };
+    try_send_reply(write_accounting_response(
+        stream,
+        &request.header,
+        &response,
+        transport,
+    ))
+    .await;
+    Ok(LoopControl::Break)
+}
+
 async fn handle_accounting_packet<S>(
     stream: &mut S,
     request: &AccountingRequest,
@@ -2647,20 +2713,7 @@ where
     }
 
     if let Some(err_msg) = validate_acct_single_connect(single_connect, request, peer) {
-        let response = AccountingResponse {
-            status: ACCT_STATUS_ERROR,
-            server_msg: err_msg,
-            data: String::new(),
-            args: Vec::new(),
-        };
-        try_send_reply(write_accounting_response(
-            stream,
-            &request.header,
-            &response,
-            transport,
-        ))
-        .await;
-        return Ok(LoopControl::Break);
+        return handle_acct_single_connect_error(stream, request, transport, err_msg).await;
     }
 
     if let Err(err) = request
@@ -5676,8 +5729,8 @@ mod legacy_nad_source_tests {
     fn secret_comes_from_the_source_or_from_the_only_shared_one() {
         let known: IpAddr = "192.0.2.10".parse().unwrap();
         let unknown: IpAddr = "192.0.2.11".parse().unwrap();
-        let own = Arc::new(b"per-nad-secret".to_vec());
-        let shared = Arc::new(b"shared-secret".to_vec());
+        let own = Arc::new(NadSecret::from(b"per-nad-secret".to_vec()));
+        let shared = Arc::new(NadSecret::from(b"shared-secret".to_vec()));
         let mut sources = LegacyNadSources {
             secrets: Arc::new(HashMap::from([(known, own.clone())])),
             jit_identities: Arc::new(HashMap::new()),
@@ -5750,5 +5803,83 @@ mod reply_limit_tests {
         body.truncate(body.len() - password_length);
         let elapsed = serve_peer_that_does_not_read(packet(kind, 1, FLAGGED, &body)).await;
         assert_eq!(elapsed.as_secs(), 10);
+    }
+}
+
+#[cfg(test)]
+mod conn_limiter_tests {
+    use super::*;
+
+    /// Drop a guard and let the task that frees its slot run.
+    async fn close(guard: ConnGuard) {
+        drop(guard);
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn address_is_forgotten_with_its_last_connection() {
+        let limiter = ConnLimiter::new(2);
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let first = limiter.try_acquire(ip).await.unwrap();
+        let second = limiter.try_acquire(ip).await.unwrap();
+        assert!(limiter.try_acquire(ip).await.is_none());
+
+        close(first).await;
+        assert_eq!(limiter.counts.lock().await.get(&ip), Some(&1));
+        let third = limiter.try_acquire(ip).await.unwrap();
+        assert!(limiter.try_acquire(ip).await.is_none());
+
+        close(second).await;
+        close(third).await;
+        assert!(limiter.counts.lock().await.is_empty());
+        assert!(limiter.try_acquire(ip).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn no_address_is_kept_without_a_limit() {
+        let limiter = ConnLimiter::new(0);
+        let guard = limiter.try_acquire("192.0.2.10".parse().unwrap()).await;
+        close(guard.unwrap()).await;
+        assert!(limiter.counts.lock().await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod certificate_admission_tests {
+    use super::*;
+
+    const ACTIVE: &str = "router-a.example.mil";
+    const INACTIVE: &str = "router-b.example.mil";
+    const LISTED: &str = "router-c.example.mil";
+
+    /// A certificate can have several names. One of an inactive NAD refuses it, one of
+    /// an active NAD admits it, and the order of the names has no effect.
+    #[test]
+    fn each_name_of_a_certificate_counts() {
+        let identity = NadIdentity::parse(ACTIVE).unwrap();
+        let snapshot = RuntimeNadSnapshot {
+            legacy_secrets: Arc::default(),
+            legacy_identities: Arc::default(),
+            tls_identities: Arc::new(HashMap::from([(ACTIVE.to_owned(), identity)])),
+            inactive_certificates: Arc::new(HashSet::from([INACTIVE.to_owned()])),
+            statuses: Arc::default(),
+            reconciled_at: time::OffsetDateTime::now_utc(),
+        };
+        let listed = [LISTED.to_owned()];
+        for (names, admitted) in [
+            ([LISTED, "other.example.mil"], true),
+            ([INACTIVE, "other.example.mil"], false),
+            ([INACTIVE, LISTED], false),
+            ([INACTIVE, ACTIVE], true),
+        ] {
+            let mut names = names.map(str::to_owned);
+            for (cn, san) in [(&listed[..], &[][..]), (&[][..], &listed[..])] {
+                for _ in 0..2 {
+                    names.reverse();
+                    let checked = check_cert_names_allowed(&names, cn, san, Some(&snapshot));
+                    assert_eq!(checked.is_ok(), admitted, "{names:?}");
+                }
+            }
+        }
     }
 }

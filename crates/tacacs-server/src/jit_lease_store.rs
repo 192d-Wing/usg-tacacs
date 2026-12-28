@@ -621,7 +621,7 @@ pub(crate) mod tests {
     use crate::ascii::AsciiConfig;
     use crate::config::StaticCreds;
     use crate::ip_limiter::IpRateLimiter;
-    use crate::nad_reconciler::{CliNad, RuntimeNadRegistry};
+    use crate::nad_reconciler::{CliNad, NadSecret, RuntimeNadRegistry};
     use crate::nad_store::NadStore;
     use crate::server::{
         AuthContext, ConnLimiter, ConnectionConfig, TlsIdentityConfig, serve_legacy, serve_tls,
@@ -733,7 +733,7 @@ pub(crate) mod tests {
         );
         AuthContext {
             policy: Arc::new(RwLock::new(test_policy())),
-            secret: Some(Arc::new(b"unused-tls-secret".to_vec())),
+            secret: Some(Arc::new(b"unused-tls-secret".to_vec().into())),
             credentials: Arc::new(static_creds),
             ldap: None,
             icam: None,
@@ -745,7 +745,6 @@ pub(crate) mod tests {
                 "router-a.example.mil".to_owned(),
                 "router-b.example.mil".to_owned(),
             ])),
-            runtime_nads: None,
             jit_nad_identity: None,
         }
     }
@@ -767,7 +766,7 @@ pub(crate) mod tests {
         }
     }
 
-    async fn legacy_pap(
+    pub(crate) async fn legacy_pap(
         address: SocketAddr,
         source: Ipv4Addr,
         secret: &[u8],
@@ -969,7 +968,7 @@ pub(crate) mod tests {
             CreateLeaseOutcome::Created(value) => value,
             CreateLeaseOutcome::Replay(_) => panic!("first request must create a lease"),
         };
-        let secret = Arc::new(b"router-a-unique-shared-secret".to_vec());
+        let secret = Arc::new(NadSecret::from(b"router-a-unique-shared-secret".to_vec()));
         let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = reservation.local_addr().unwrap();
         drop(reservation);
@@ -1081,7 +1080,7 @@ pub(crate) mod tests {
         .await
         .unwrap();
         let mut context = test_auth_context(store);
-        context.secret = Some(Arc::new(SHARED_SECRET.to_vec()));
+        context.secret = Some(Arc::new(SHARED_SECRET.to_vec().into()));
         let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = reservation.local_addr().unwrap();
         drop(reservation);
@@ -1100,7 +1099,7 @@ pub(crate) mod tests {
 
     const SHARED_SECRET: &[u8] = b"one-secret-for-all-nads";
     /// The password of the static account in `test_auth_context`.
-    const STATIC_PASSWORD: &[u8] = &[b'A'; 32];
+    pub(crate) const STATIC_PASSWORD: &[u8] = &[b'A'; 32];
 
     /// The secret file of the only managed NAD is missing, so the active map is empty.
     #[sqlx::test]
@@ -1119,6 +1118,22 @@ pub(crate) mod tests {
         server.abort();
     }
 
+    /// Another NAD is active, so the map has an entry, but none for this source.
+    #[sqlx::test]
+    async fn jit_e2e_unknown_source_is_refused_while_another_nad_is_active(pool: PgPool) {
+        let other = CliNad {
+            source_address: Ipv4Addr::new(192, 0, 2, 10).into(),
+            secret: Arc::new(b"router-b-unique-shared-secret".to_vec().into()),
+            identity: Some(NadIdentity::parse("router-b.example.mil").unwrap()),
+        };
+        let (address, server) = serve_with_registry(test_store(pool), vec![], vec![other]).await;
+        for secret in [SHARED_SECRET, b"router-b-unique-shared-secret"] {
+            let login = legacy_pap(address, Ipv4Addr::LOCALHOST, secret, STATIC_PASSWORD);
+            assert_eq!(login.await, None);
+        }
+        server.abort();
+    }
+
     #[sqlx::test]
     async fn jit_e2e_cli_nad_uses_leases_only(pool: PgPool) {
         let store = test_store(pool);
@@ -1129,7 +1144,7 @@ pub(crate) mod tests {
         let secret = b"router-a-unique-shared-secret";
         let nad = CliNad {
             source_address: Ipv4Addr::LOCALHOST.into(),
-            secret: Arc::new(secret.to_vec()),
+            secret: Arc::new(secret.to_vec().into()),
             identity: Some(NadIdentity::parse("router-a.example.mil").unwrap()),
         };
         let (address, server) = serve_with_registry(store, vec![], vec![nad]).await;

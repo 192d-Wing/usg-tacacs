@@ -603,6 +603,44 @@ async fn tls_violation_ends_single_connect_connection() {
     assert_eq!(event_names(&records), ["packet_refused", "conn_close"]);
 }
 
+/// After a single-connect login, an accounting request without the flag or for
+/// another user gets an ERROR of its type, and the connection ends.
+#[tokio::test]
+async fn tls_accounting_violation_gets_error_and_ends_the_connection() {
+    let lab = TlsLab::start(auth_context());
+    let both = FLAGGED | SINGLE;
+    let mut other_user = acct_request();
+    let name = other_user.len() - "tty0192.0.2.7task_id=7service=shell".len() - 1;
+    other_user[name] = b'x';
+    for (flags, body, text) in [
+        (
+            FLAGGED,
+            acct_request(),
+            "single-connection flag required after authentication",
+        ),
+        (both, other_user, "single-connection user mismatch"),
+    ] {
+        let mut stream = lab.connect().await;
+        send(
+            &mut stream,
+            &packet(AUTHEN, 1, both, &authen_start(2, &PASSWORD)),
+        )
+        .await;
+        assert_eq!(status(AUTHEN, &reply(&mut stream).await.1), 0x01);
+        // The same request with the flag and the user of the login is served.
+        send(&mut stream, &packet(ACCT, 1, both, &acct_request())).await;
+        assert_eq!(status(ACCT, &reply(&mut stream).await.1), 0x01);
+
+        send(&mut stream, &packet(ACCT, 1, flags, &body)).await;
+        let (head, answer) = reply(&mut stream).await;
+        assert_eq!(head, [0xC0, ACCT, 2, flags, 0, 0, 0, 42]);
+        let mut expected = vec![0, text.len() as u8, 0, 0, 0x02];
+        expected.extend_from_slice(text.as_bytes());
+        assert_eq!(answer, expected);
+        lab.wait_until_closed().await;
+    }
+}
+
 /// T5: no reply where the server has no valid sequence number or version, and a
 /// header alone for types without an ERROR status.
 #[tokio::test]
@@ -739,9 +777,9 @@ impl LegacyLab {
     fn start(source: Option<IpAddr>, shared: Option<&[u8]>) -> Self {
         let address = free_address();
         let mut auth_ctx = auth_context();
-        auth_ctx.secret = shared.map(|secret| Arc::new(secret.to_vec()));
+        auth_ctx.secret = shared.map(|secret| Arc::new(secret.to_vec().into()));
         let secrets: HashMap<_, _> = source
-            .map(|ip| (ip, Arc::new(LEGACY_SECRET.to_vec())))
+            .map(|ip| (ip, Arc::new(LEGACY_SECRET.to_vec().into())))
             .into_iter()
             .collect();
         let server = tokio::spawn(serve_legacy(

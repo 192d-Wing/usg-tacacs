@@ -16,6 +16,7 @@
 //! | AU-12 | Audit and Accountability | Implemented | 2026-01-31 | See functions below |
 //! | AU-2 | Audit and Accountability | Implemented | 2026-01-31 | See functions below |
 //! | CM-3 | Configuration Management | Implemented | 2026-01-31 | See functions below |
+//! | SC-5 | System and Communications Protection | Implemented | 2026-12-28 | See functions below |
 //! | SC-8 | System and Communications Protection | Implemented | 2026-01-31 | See functions below |
 //!
 //! <details>
@@ -25,14 +26,14 @@
 //! {
 //!   "nist_framework": "NIST SP 800-53 Rev. 5",
 //!   "software_version": "0.77.1",
-//!   "last_validation": "2026-01-31",
+//!   "last_validation": "2026-12-28",
 //!   "control_families": [
 //!     "AC",
 //!     "AU",
 //!     "CM",
 //!     "SC"
 //!   ],
-//!   "total_controls": 7,
+//!   "total_controls": 8,
 //!   "file_path": "crates/tacacs-server/src/api/mod.rs"
 //! }
 //! ```
@@ -68,18 +69,36 @@ use crate::nad_store::NadStore;
 use crate::server::{ConnLimiter, PolicyReloadRequest, accept_tls};
 use crate::session_registry::SessionRegistry;
 use axum::body::Body;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use openssl::nid::Nid;
 use openssl::x509::X509;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::Arc;
-use tokio::net::TcpListener;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{RwLock, mpsc};
+use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tracing::{error, info, warn};
 use usg_tacacs_policy::PolicyEngine;
+
+/// Time limit for one request head. It also ends an idle keep-alive connection.
+const API_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Time after which a connection takes no further request.
+const API_CONNECTION_LIFETIME: Duration = Duration::from_secs(120);
+
+/// Time that the last request then has to end. It is longer than the limit of
+/// `middleware::request_context` for the request body and the handler, so it cuts off
+/// only a peer that does not read its response.
+const API_CLOSE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Pause after an accept error. An error such as EMFILE leaves the connection in the
+/// queue, so the next accept would fail at once.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(100);
 
 /// Extract typed identity candidates from a TLS peer certificate.
 ///
@@ -159,6 +178,7 @@ async fn handle_tls_connection(
 /// | Control | Name | Implementation |
 /// |---------|------|----------------|
 /// | AC-3 | Access Enforcement | Injects TlsClientIdentity for RBAC middleware |
+/// | SC-5 | Denial of Service Protection | Time limits on request heads and on the whole connection |
 async fn serve_tls_api_connection(
     tls_stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     peer_addr: SocketAddr,
@@ -187,12 +207,24 @@ async fn serve_tls_api_connection(
             }
         });
 
-    if let Err(e) = hyper::server::conn::http1::Builder::new()
-        .serve_connection(io, hyper_service)
-        .await
-        && !e.is_incomplete_message()
-    {
-        error!(peer = %peer_addr, error = %e, "API connection error");
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(API_HEADER_TIMEOUT);
+    let mut connection = pin!(builder.serve_connection(io, hyper_service));
+    let mut ended = timeout(API_CONNECTION_LIFETIME, connection.as_mut()).await;
+    if ended.is_err() {
+        connection.as_mut().graceful_shutdown();
+        ended = timeout(API_CLOSE_LIMIT, connection).await;
+    }
+    match ended {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) if e.is_incomplete_message() => {}
+        Ok(Err(e)) if e.is_timeout() => {
+            info!(peer = %peer_addr, "API connection closed: no complete request in time");
+        }
+        Ok(Err(e)) => error!(peer = %peer_addr, error = %e, "API connection error"),
+        Err(_) => warn!(peer = %peer_addr, "API connection dropped: time limit reached"),
     }
 }
 
@@ -244,6 +276,15 @@ pub async fn serve_api(
 }
 
 /// Accept management connections until the process ends.
+///
+/// The loop has no bound because it is the service itself. Every turn waits, for a
+/// connection or for the pause after an error.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-5 | Denial of Service Protection | Passes each connection on with the per-IP limiter |
 async fn accept_api_connections(
     listener: TcpListener,
     tls_acceptor: TlsAcceptor,
@@ -251,12 +292,9 @@ async fn accept_api_connections(
     conn_limiter: ConnLimiter,
 ) -> anyhow::Result<()> {
     loop {
-        let (stream, peer_addr) = match listener.accept().await {
-            Ok(conn) => conn,
-            Err(e) => {
-                error!(error = %e, "failed to accept API connection");
-                continue;
-            }
+        let accepted = listener.accept().await;
+        let Some((stream, peer_addr)) = accepted_or_pause(accepted).await else {
+            continue;
         };
         let acceptor = tls_acceptor.clone();
         let app = app.clone();
@@ -264,6 +302,26 @@ async fn accept_api_connections(
         tokio::spawn(async move {
             handle_tls_connection(stream, peer_addr, acceptor, app, limiter).await;
         });
+    }
+}
+
+/// Return the accepted connection, or log the error and pause.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-5 | Denial of Service Protection | An error that persists cannot take up the processor |
+async fn accepted_or_pause(
+    accepted: std::io::Result<(TcpStream, SocketAddr)>,
+) -> Option<(TcpStream, SocketAddr)> {
+    match accepted {
+        Ok(connection) => Some(connection),
+        Err(e) => {
+            error!(error = %e, "failed to accept API connection");
+            tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+            None
+        }
     }
 }
 
@@ -281,10 +339,7 @@ mod tests {
     };
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use rustls::{ClientConfig, RootCertStore, ServerConfig};
-    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
-    use tokio::time::timeout;
     use tokio_rustls::TlsConnector;
 
     struct TestPki {
@@ -459,7 +514,6 @@ mod tests {
     /// connections from its address are refused, and then the slot is free again.
     #[tokio::test]
     async fn management_listener_limits_handshake_time_and_connections() {
-        const WAIT: Duration = Duration::from_secs(4);
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let pki = test_pki();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -508,5 +562,171 @@ mod tests {
         let mut bytes = Vec::new();
         let dropped = timeout(Duration::from_secs(4), silent.read_to_end(&mut bytes)).await;
         assert_eq!(dropped.expect("silent peer is not dropped").unwrap(), 0);
+    }
+
+    type ClientStream = tokio_rustls::client::TlsStream<TcpStream>;
+
+    const WAIT: Duration = Duration::from_secs(4);
+    const REQUEST: &[u8] = b"GET /probe HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+    /// The accept loop with one slot for each address, and a client for it.
+    struct ApiLab {
+        address: SocketAddr,
+        pki: TestPki,
+        server: tokio::task::JoinHandle<anyhow::Result<()>>,
+    }
+
+    impl Drop for ApiLab {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    impl ApiLab {
+        async fn start() -> Self {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let pki = test_pki();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new()
+                .route("/probe", get(|| async { "ok" }).post(|_: String| async {}))
+                .route("/large", get(|| async { vec![0_u8; 32 << 20] }))
+                .layer(axum::middleware::from_fn(middleware::request_context));
+            let limiter = ConnLimiter::new(1);
+            let accept = accept_api_connections(listener, server_acceptor(&pki), app, limiter);
+            let server = tokio::spawn(accept);
+            Self {
+                address,
+                pki,
+                server,
+            }
+        }
+
+        async fn connect(&self) -> ClientStream {
+            let connector = client_connector(&self.pki, true, true);
+            let stream = connect(self.address, connector).await.unwrap();
+            // The client is ready first; let the server end the handshake, too.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stream
+        }
+
+        /// The only slot of this address is free if a request is answered.
+        async fn assert_slot(&self, free: bool) {
+            let connector = client_connector(&self.pki, true, true);
+            let answered = match connect(self.address, connector).await {
+                Ok(mut stream) => get_probe(&mut stream).await,
+                Err(_) => false,
+            };
+            assert_eq!(answered, free);
+        }
+    }
+
+    /// Send one request on a connection that stays open; true if it is answered.
+    async fn get_probe(stream: &mut ClientStream) -> bool {
+        if stream.write_all(REQUEST).await.is_err() {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        while !bytes.ends_with(b"\r\n\r\nok") {
+            let read = timeout(WAIT, stream.read_buf(&mut bytes)).await;
+            if !matches!(read.expect("no answer and no close"), Ok(1..)) {
+                return false;
+            }
+        }
+        bytes.starts_with(b"HTTP/1.1 200 OK")
+    }
+
+    /// Everything up to the close, which can come without a TLS close_notify.
+    async fn read_until_close(stream: &mut ClientStream) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let read = timeout(WAIT, stream.read_to_end(&mut bytes)).await;
+        let _ = read.expect("the connection stays open");
+        bytes
+    }
+
+    async fn assert_open(stream: &mut ClientStream) {
+        let read = timeout(Duration::from_millis(100), stream.read_u8()).await;
+        assert!(read.is_err(), "closed before the limit");
+    }
+
+    #[tokio::test]
+    async fn management_connection_that_sends_nothing_is_closed_and_frees_its_slot() {
+        let lab = ApiLab::start().await;
+        let mut idle = lab.connect().await;
+        skip(Duration::from_secs(29)).await;
+        assert_open(&mut idle).await;
+        lab.assert_slot(false).await;
+        skip(Duration::from_secs(1)).await;
+        assert!(read_until_close(&mut idle).await.is_empty());
+        lab.assert_slot(true).await;
+    }
+
+    #[tokio::test]
+    async fn management_request_head_has_a_time_limit() {
+        let lab = ApiLab::start().await;
+        let mut slow = lab.connect().await;
+        // One byte after the other does not extend the limit.
+        for byte in &REQUEST[..3] {
+            slow.write_all(&[*byte]).await.unwrap();
+            assert_open(&mut slow).await;
+            skip(Duration::from_secs(10)).await;
+        }
+        assert!(read_until_close(&mut slow).await.is_empty());
+        lab.assert_slot(true).await;
+    }
+
+    #[tokio::test]
+    async fn management_request_body_has_a_time_limit() {
+        let lab = ApiLab::start().await;
+        let mut slow = lab.connect().await;
+        slow.write_all(b"POST /probe HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n1")
+            .await
+            .unwrap();
+        assert_open(&mut slow).await;
+        skip(Duration::from_secs(30)).await;
+        let answer = read_until_close(&mut slow).await;
+        assert!(answer.starts_with(b"HTTP/1.1 504"));
+        lab.assert_slot(true).await;
+    }
+
+    #[tokio::test]
+    async fn management_response_that_is_not_read_has_a_time_limit() {
+        let lab = ApiLab::start().await;
+        let mut deaf = lab.connect().await;
+        deaf.write_all(b"GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        // Real time, in which the server fills the buffers of the socket.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        skip(API_CONNECTION_LIFETIME).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        lab.assert_slot(false).await;
+        skip(API_CLOSE_LIMIT).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        lab.assert_slot(true).await;
+    }
+
+    #[tokio::test]
+    async fn management_connection_stays_open_between_requests() {
+        let lab = ApiLab::start().await;
+        let mut stream = lab.connect().await;
+        // Each pause is shorter than the limit for one, their sum is not.
+        for _ in 0..4 {
+            assert!(get_probe(&mut stream).await);
+            skip(Duration::from_secs(25)).await;
+        }
+        assert!(get_probe(&mut stream).await);
+        // 100 s are over; the lifetime ends before the next pause does.
+        skip(Duration::from_secs(20)).await;
+        assert!(read_until_close(&mut stream).await.is_empty());
+        lab.assert_slot(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_error_is_followed_by_a_pause() {
+        let begin = tokio::time::Instant::now();
+        let error = std::io::Error::other("no descriptor is free");
+        assert!(accepted_or_pause(Err(error)).await.is_none());
+        assert_eq!(begin.elapsed(), ACCEPT_ERROR_PAUSE);
     }
 }
