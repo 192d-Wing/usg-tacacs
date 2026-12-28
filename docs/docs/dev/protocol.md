@@ -24,12 +24,33 @@ protocol algorithm for interoperability and never substitute it for TLS,
 IPsec, or a protected management network. NAD secret selection occurs only
 after exact preserved-source lookup.
 
+A packet with `TAC_PLUS_UNENCRYPTED_FLAG` set is refused before its body is read
+(RFC 8907 section 4.5). The writers never set the flag here.
+
 ## TLS transport
 
 The RFC 9887 role accepts TLS 1.3 with client certificates. The validated
 certificate identity is bound to the connection before TACACS packets are
 processed. Do not derive identity from application headers or an untrusted
 proxy.
+
+`TAC_PLUS_UNENCRYPTED_FLAG` is required in every packet, and bodies are never
+obfuscated (RFC 9887 section 4). `read_packet` returns the typed error
+`UnencryptedFlagMissing` for a packet without it, before the body is read. The
+server records `packet_refused`, sends the ERROR reply and closes the
+connection.
+
+## Choosing the transport
+
+Every reader and writer in `tacacs-proto` takes a `Transport`, which holds the
+flag rule and the body transformation:
+
+- `Transport::Tls` has no secret and never obfuscates.
+- `Transport::Legacy { secret }` cannot be built without a secret.
+
+The listener or connector sets it when the connection is made. Never derive it
+from packet content or from a missing secret. The exception is
+`write_authen_start`, which takes a secret and is for the legacy transport only.
 
 ## Session behavior
 
@@ -42,7 +63,7 @@ were not validated.
 
 Required classes include round trips, golden vectors, boundary lengths,
 malformed/truncated bodies, invalid sequence/type combinations, obfuscation
-vectors, TLS downgrade/client-certificate rejection, single-connect reuse,
+vectors, the unencrypted flag on both transports, TLS downgrade/client-certificate rejection, single-connect reuse,
 timeout/limit behavior, fuzzing, and cross-NAD identity isolation.
 
 Protocol changes require an RFC-section citation, compatibility analysis,

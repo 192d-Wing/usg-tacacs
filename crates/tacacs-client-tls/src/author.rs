@@ -66,14 +66,14 @@
 //! - **CM-5 (Access Restrictions for Change)**: Enforces authorization for
 //!   configuration commands to prevent unauthorized system changes.
 
-use crate::client::{Session, TacacsClient};
-use anyhow::{Context, Result};
+use crate::client::TacacsClient;
+use crate::packet::{FieldReader, ReplyBody, length_u8};
+use anyhow::Result;
 use bytes::{BufMut, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, instrument};
 use usg_tacacs_proto::{
     AUTHOR_STATUS_ERROR, AUTHOR_STATUS_FAIL, AUTHOR_STATUS_PASS_ADD, AUTHOR_STATUS_PASS_REPL,
-    TYPE_AUTHOR, VERSION,
+    TYPE_AUTHOR,
 };
 
 /// Authentication method used for the authorization request.
@@ -141,7 +141,7 @@ impl TacacsClient {
         let session = self.new_session();
 
         // Build arguments list
-        let mut args = vec![format!("service=shell"), format!("cmd={}", cmd)];
+        let mut args = vec!["service=shell".to_string(), format!("cmd={}", cmd)];
         for arg in cmd_args {
             args.push(format!("cmd-arg={}", arg));
         }
@@ -155,10 +155,9 @@ impl TacacsClient {
             b"", // port
             b"", // rem_addr
             &args,
-        );
+        )?;
 
-        send_author_packet(&mut self.writer, &session, &body).await?;
-        let reply = recv_author_reply(&mut self.reader).await?;
+        let reply: AuthorReply = self.exchange(&session, &body).await?;
 
         debug!(status = reply.status, "received authorization reply");
 
@@ -208,10 +207,9 @@ impl TacacsClient {
             b"",
             b"",
             &args,
-        );
+        )?;
 
-        send_author_packet(&mut self.writer, &session, &body).await?;
-        let reply = recv_author_reply(&mut self.reader).await?;
+        let reply: AuthorReply = self.exchange(&session, &body).await?;
 
         debug!(
             status = reply.status,
@@ -249,10 +247,9 @@ impl TacacsClient {
             b"",
             b"",
             args,
-        );
+        )?;
 
-        send_author_packet(&mut self.writer, &session, &body).await?;
-        let reply = recv_author_reply(&mut self.reader).await?;
+        let reply: AuthorReply = self.exchange(&session, &body).await?;
 
         debug!(status = reply.status, "received custom authorization reply");
 
@@ -271,21 +268,21 @@ fn build_author_request(
     port: &[u8],
     rem_addr: &[u8],
     args: &[String],
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut buf = BytesMut::new();
 
     buf.put_u8(authen_method);
     buf.put_u8(priv_lvl);
     buf.put_u8(authen_type);
     buf.put_u8(authen_service);
-    buf.put_u8(user.len() as u8);
-    buf.put_u8(port.len() as u8);
-    buf.put_u8(rem_addr.len() as u8);
-    buf.put_u8(args.len() as u8);
+    buf.put_u8(length_u8("user name", user.len())?);
+    buf.put_u8(length_u8("port", port.len())?);
+    buf.put_u8(length_u8("remote address", rem_addr.len())?);
+    buf.put_u8(length_u8("argument list", args.len())?);
 
     // Argument lengths
     for arg in args {
-        buf.put_u8(arg.len() as u8);
+        buf.put_u8(length_u8("argument", arg.len())?);
     }
 
     buf.extend_from_slice(user);
@@ -297,27 +294,7 @@ fn build_author_request(
         buf.extend_from_slice(arg.as_bytes());
     }
 
-    buf.to_vec()
-}
-
-/// Send an authorization packet.
-async fn send_author_packet<W>(writer: &mut W, session: &Session, body: &[u8]) -> Result<()>
-where
-    W: AsyncWriteExt + Unpin,
-{
-    let mut header = [0u8; 12];
-    header[0] = VERSION;
-    header[1] = TYPE_AUTHOR;
-    header[2] = session.seq_no;
-    header[3] = 0; // flags
-    header[4..8].copy_from_slice(&session.session_id.to_be_bytes());
-    header[8..12].copy_from_slice(&(body.len() as u32).to_be_bytes());
-
-    writer.write_all(&header).await.context("writing header")?;
-    writer.write_all(body).await.context("writing body")?;
-    writer.flush().await.context("flushing")?;
-
-    Ok(())
+    Ok(buf.to_vec())
 }
 
 /// Authorization reply from server.
@@ -328,78 +305,36 @@ struct AuthorReply {
     args: Vec<String>,
 }
 
-/// Maximum body length for authorization replies (256 KB).
-///
-/// # NIST Controls
-/// - **SI-10 (Information Input Validation)**: Prevents allocation of excessively large buffers
-const MAX_BODY_LEN: usize = 262_144;
+impl ReplyBody for AuthorReply {
+    const PACKET_TYPE: u8 = TYPE_AUTHOR;
 
-/// Receive an authorization reply.
-async fn recv_author_reply<R>(reader: &mut R) -> Result<AuthorReply>
-where
-    R: AsyncReadExt + Unpin,
-{
-    // Read header
-    let mut header = [0u8; 12];
-    reader
-        .read_exact(&mut header)
-        .await
-        .context("reading reply header")?;
+    /// Parse the body of an authorization reply.
+    ///
+    /// RFC 8907 §6.2: status, argument count, `server_msg` length, data length, one
+    /// length per argument, then the fields. The count is one byte, so the loops end
+    /// after at most 255 arguments.
+    fn parse(body: &[u8]) -> Result<Self> {
+        let mut fields = FieldReader::new(body);
+        let status = fields.u8()?;
+        let arg_cnt = usize::from(fields.u8()?);
+        let server_msg_len = fields.length()?;
+        let data_len = fields.length()?;
+        let arg_lens = fields.bytes(arg_cnt)?;
+        let server_msg = fields.text(server_msg_len)?;
+        let data = fields.text(data_len)?;
+        let args = arg_lens
+            .iter()
+            .map(|len| fields.text(usize::from(*len)))
+            .collect::<Result<Vec<_>>>()?;
+        fields.finish()?;
 
-    let length = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
-
-    if length > MAX_BODY_LEN {
-        anyhow::bail!(
-            "authorization reply body length {} exceeds maximum {}",
-            length,
-            MAX_BODY_LEN
-        );
+        Ok(Self {
+            status,
+            server_msg,
+            data,
+            args,
+        })
     }
-
-    // Read body
-    let mut body = vec![0u8; length];
-    reader
-        .read_exact(&mut body)
-        .await
-        .context("reading reply body")?;
-
-    if body.len() < 6 {
-        anyhow::bail!("authorization reply too short");
-    }
-
-    let status = body[0];
-    let arg_cnt = body[1] as usize;
-    let server_msg_len = u16::from_be_bytes([body[2], body[3]]) as usize;
-    let data_len = u16::from_be_bytes([body[4], body[5]]) as usize;
-
-    let mut cursor = 6;
-
-    // Read argument lengths
-    let arg_lens: Vec<u8> = body[cursor..cursor + arg_cnt].to_vec();
-    cursor += arg_cnt;
-
-    // Read server_msg
-    let server_msg = String::from_utf8_lossy(&body[cursor..cursor + server_msg_len]).to_string();
-    cursor += server_msg_len;
-
-    // Read data
-    let data = String::from_utf8_lossy(&body[cursor..cursor + data_len]).to_string();
-    cursor += data_len;
-
-    // Read arguments
-    let mut args = Vec::with_capacity(arg_cnt);
-    for len in arg_lens {
-        let arg = String::from_utf8_lossy(&body[cursor..cursor + len as usize]).to_string();
-        cursor += len as usize;
-        args.push(arg);
-    }
-
-    Ok(AuthorReply {
-        status,
-        server_msg,
-        data,
-        args,
-    })
 }
 
 /// Parse authorization reply into result enum.
@@ -451,7 +386,8 @@ mod tests {
             b"",
             b"",
             &args,
-        );
+        )
+        .unwrap();
 
         assert_eq!(body[0], AUTHEN_METHOD_TACACSPLUS);
         assert_eq!(body[1], 0); // priv_lvl
@@ -470,13 +406,41 @@ mod tests {
             b"tty0",
             b"192.168.1.1",
             &[],
-        );
+        )
+        .unwrap();
 
         assert_eq!(body[1], 15); // priv_lvl
         assert_eq!(body[4], 5); // user len
         assert_eq!(body[5], 4); // port len
         assert_eq!(body[6], 11); // rem_addr len
         assert_eq!(body[7], 0); // arg count
+    }
+
+    #[test]
+    fn parse_author_reply_reads_every_field() {
+        let reply = AuthorReply::parse(b"\x01\x02\x00\x02\x00\x01\x03\x00hidabc").unwrap();
+        assert_eq!(reply.status, AUTHOR_STATUS_PASS_ADD);
+        assert_eq!(reply.server_msg, "hi");
+        assert_eq!(reply.data, "d");
+        assert_eq!(reply.args, ["abc", ""]);
+    }
+
+    /// A reply that lies about its lengths used to panic the client.
+    #[test]
+    fn parse_author_reply_refuses_every_wrong_length() {
+        let valid = b"\x01\x02\x00\x02\x00\x01\x03\x00hidabc";
+        for len in 0..valid.len() {
+            assert!(AuthorReply::parse(&valid[..len]).is_err(), "length {len}");
+        }
+        for body in [
+            b"\x01\xff\x00\x00\x00\x00".as_slice(),
+            b"\x01\x00\xff\xff\x00\x00",
+            b"\x01\x00\x00\x00\xff\xff",
+            b"\x01\x01\x00\x00\x00\x00\xff",
+            b"\x01\x00\x00\x00\x00\x00trailing",
+        ] {
+            assert!(AuthorReply::parse(body).is_err(), "accepted {body:?}");
+        }
     }
 
     #[test]
@@ -549,5 +513,22 @@ mod tests {
             }
             _ => panic!("expected Error"),
         }
+    }
+
+    /// Each field, each argument and the argument count take 255, not 256.
+    #[test]
+    fn build_author_request_limits_every_field() {
+        let build = |lens: [usize; 3], args: &[String]| {
+            let [user, port, rem_addr] = lens.map(|len| vec![b'x'; len]);
+            build_author_request(6, 0, 2, 1, &user, &port, &rem_addr, args)
+        };
+        let body = build([255; 3], &vec!["x".repeat(255); 255]).unwrap();
+        assert_eq!(body[4..8], [255; 4]);
+        assert_eq!(body.len(), 8 + 255 + 3 * 255 + 255 * 255);
+        for lens in [[256, 0, 0], [0, 256, 0], [0, 0, 256]] {
+            assert!(build(lens, &[]).is_err(), "lengths {lens:?}");
+        }
+        assert!(build([0; 3], &["x".repeat(256)]).is_err());
+        assert!(build([0; 3], &vec!["x".to_string(); 256]).is_err());
     }
 }

@@ -71,14 +71,14 @@
 //! - **AU-14 (Session Audit)**: Provides session-level accounting with
 //!   elapsed time, status, and data transfer metrics.
 
-use crate::client::{Session, TacacsClient};
-use anyhow::{Context, Result};
+use crate::client::TacacsClient;
+use crate::packet::{FieldReader, ReplyBody, length_u8};
+use anyhow::Result;
 use bytes::{BufMut, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, instrument};
 use usg_tacacs_proto::{
     ACCT_FLAG_START, ACCT_FLAG_STOP, ACCT_FLAG_WATCHDOG, ACCT_STATUS_ERROR, ACCT_STATUS_SUCCESS,
-    TYPE_ACCT, VERSION,
+    TYPE_ACCT,
 };
 
 /// Authentication method used for accounting requests.
@@ -138,10 +138,9 @@ impl TacacsClient {
             b"", // port
             b"", // rem_addr
             &args,
-        );
+        )?;
 
-        send_acct_packet(&mut self.writer, &session, &body).await?;
-        let reply = recv_acct_reply(&mut self.reader).await?;
+        let reply: AcctReply = self.exchange(&session, &body).await?;
 
         debug!(status = reply.status, "received accounting start reply");
 
@@ -199,10 +198,9 @@ impl TacacsClient {
             b"",
             b"",
             &args,
-        );
+        )?;
 
-        send_acct_packet(&mut self.writer, &session, &body).await?;
-        let reply = recv_acct_reply(&mut self.reader).await?;
+        let reply: AcctReply = self.exchange(&session, &body).await?;
 
         debug!(status = reply.status, "received accounting stop reply");
 
@@ -249,10 +247,9 @@ impl TacacsClient {
             b"",
             b"",
             &args,
-        );
+        )?;
 
-        send_acct_packet(&mut self.writer, &session, &body).await?;
-        let reply = recv_acct_reply(&mut self.reader).await?;
+        let reply: AcctReply = self.exchange(&session, &body).await?;
 
         debug!(status = reply.status, "received accounting watchdog reply");
 
@@ -293,7 +290,7 @@ impl TacacsClient {
         };
 
         let mut args = vec![
-            format!("service=shell"),
+            "service=shell".to_string(),
             format!("task_id={}", task_id),
             format!("cmd={}", cmd),
         ];
@@ -319,10 +316,9 @@ impl TacacsClient {
             b"",
             b"",
             &args,
-        );
+        )?;
 
-        send_acct_packet(&mut self.writer, &session, &body).await?;
-        let reply = recv_acct_reply(&mut self.reader).await?;
+        let reply: AcctReply = self.exchange(&session, &body).await?;
 
         debug!(status = reply.status, "received command accounting reply");
 
@@ -359,10 +355,9 @@ impl TacacsClient {
             b"",
             b"",
             args,
-        );
+        )?;
 
-        send_acct_packet(&mut self.writer, &session, &body).await?;
-        let reply = recv_acct_reply(&mut self.reader).await?;
+        let reply: AcctReply = self.exchange(&session, &body).await?;
 
         debug!(status = reply.status, "received custom accounting reply");
 
@@ -382,7 +377,7 @@ fn build_acct_request(
     port: &[u8],
     rem_addr: &[u8],
     args: &[String],
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut buf = BytesMut::new();
 
     buf.put_u8(flags);
@@ -390,14 +385,14 @@ fn build_acct_request(
     buf.put_u8(priv_lvl);
     buf.put_u8(authen_type);
     buf.put_u8(authen_service);
-    buf.put_u8(user.len() as u8);
-    buf.put_u8(port.len() as u8);
-    buf.put_u8(rem_addr.len() as u8);
-    buf.put_u8(args.len() as u8);
+    buf.put_u8(length_u8("user name", user.len())?);
+    buf.put_u8(length_u8("port", port.len())?);
+    buf.put_u8(length_u8("remote address", rem_addr.len())?);
+    buf.put_u8(length_u8("argument list", args.len())?);
 
     // Argument lengths
     for arg in args {
-        buf.put_u8(arg.len() as u8);
+        buf.put_u8(length_u8("argument", arg.len())?);
     }
 
     buf.extend_from_slice(user);
@@ -409,27 +404,7 @@ fn build_acct_request(
         buf.extend_from_slice(arg.as_bytes());
     }
 
-    buf.to_vec()
-}
-
-/// Send an accounting packet.
-async fn send_acct_packet<W>(writer: &mut W, session: &Session, body: &[u8]) -> Result<()>
-where
-    W: AsyncWriteExt + Unpin,
-{
-    let mut header = [0u8; 12];
-    header[0] = VERSION;
-    header[1] = TYPE_ACCT;
-    header[2] = session.seq_no;
-    header[3] = 0; // flags
-    header[4..8].copy_from_slice(&session.session_id.to_be_bytes());
-    header[8..12].copy_from_slice(&(body.len() as u32).to_be_bytes());
-
-    writer.write_all(&header).await.context("writing header")?;
-    writer.write_all(body).await.context("writing body")?;
-    writer.flush().await.context("flushing")?;
-
-    Ok(())
+    Ok(buf.to_vec())
 }
 
 /// Accounting reply from server.
@@ -440,67 +415,28 @@ struct AcctReply {
     data: String,
 }
 
-/// Maximum body length for accounting replies (256 KB).
-///
-/// # NIST Controls
-/// - **SI-10 (Information Input Validation)**: Prevents allocation of excessively large buffers
-const MAX_BODY_LEN: usize = 262_144;
+impl ReplyBody for AcctReply {
+    const PACKET_TYPE: u8 = TYPE_ACCT;
 
-/// Receive an accounting reply.
-async fn recv_acct_reply<R>(reader: &mut R) -> Result<AcctReply>
-where
-    R: AsyncReadExt + Unpin,
-{
-    // Read header
-    let mut header = [0u8; 12];
-    reader
-        .read_exact(&mut header)
-        .await
-        .context("reading reply header")?;
+    /// Parse the body of an accounting reply.
+    ///
+    /// RFC 8907 §7.2: `server_msg` length, data length, status, then the fields. The
+    /// status is not the first field here, unlike in the other two replies.
+    fn parse(body: &[u8]) -> Result<Self> {
+        let mut fields = FieldReader::new(body);
+        let server_msg_len = fields.length()?;
+        let data_len = fields.length()?;
+        let status = fields.u8()?;
+        let server_msg = fields.text(server_msg_len)?;
+        let data = fields.text(data_len)?;
+        fields.finish()?;
 
-    let length = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
-
-    if length > MAX_BODY_LEN {
-        anyhow::bail!(
-            "accounting reply body length {} exceeds maximum {}",
-            length,
-            MAX_BODY_LEN
-        );
+        Ok(Self {
+            status,
+            server_msg,
+            data,
+        })
     }
-
-    // Read body
-    let mut body = vec![0u8; length];
-    reader
-        .read_exact(&mut body)
-        .await
-        .context("reading reply body")?;
-
-    if body.len() < 5 {
-        anyhow::bail!("accounting reply too short");
-    }
-
-    let status = body[0];
-    let server_msg_len = u16::from_be_bytes([body[1], body[2]]) as usize;
-    let data_len = u16::from_be_bytes([body[3], body[4]]) as usize;
-
-    let server_msg = if server_msg_len > 0 && body.len() >= 5 + server_msg_len {
-        String::from_utf8_lossy(&body[5..5 + server_msg_len]).to_string()
-    } else {
-        String::new()
-    };
-
-    let data = if data_len > 0 && body.len() >= 5 + server_msg_len + data_len {
-        String::from_utf8_lossy(&body[5 + server_msg_len..5 + server_msg_len + data_len])
-            .to_string()
-    } else {
-        String::new()
-    };
-
-    Ok(AcctReply {
-        status,
-        server_msg,
-        data,
-    })
 }
 
 /// Parse accounting reply into result enum.
@@ -536,7 +472,8 @@ mod tests {
             b"",
             b"",
             &args,
-        );
+        )
+        .unwrap();
 
         assert_eq!(body[0], ACCT_FLAG_START);
         assert_eq!(body[1], AUTHEN_METHOD_TACACSPLUS);
@@ -566,7 +503,8 @@ mod tests {
             b"tty0",
             b"192.168.1.1",
             &args,
-        );
+        )
+        .unwrap();
 
         assert_eq!(body[0], ACCT_FLAG_STOP);
         assert_eq!(body[5], 5); // user len
@@ -593,10 +531,38 @@ mod tests {
             b"",
             b"",
             &args,
-        );
+        )
+        .unwrap();
 
         assert_eq!(body[0], ACCT_FLAG_WATCHDOG);
         assert_eq!(body[8], 3); // arg count
+    }
+
+    /// The bytes that the server writes for a success: lengths first, then status.
+    #[test]
+    fn parse_acct_reply_reads_lengths_before_status() {
+        let reply = AcctReply::parse(b"\x00\x02\x00\x01\x01hid").unwrap();
+        assert_eq!(reply.status, ACCT_STATUS_SUCCESS);
+        assert_eq!(reply.server_msg, "hi");
+        assert_eq!(reply.data, "d");
+
+        let empty = AcctReply::parse(b"\x00\x00\x00\x00\x01").unwrap();
+        assert!(matches!(
+            parse_acct_result(&empty),
+            AcctResult::Success { .. }
+        ));
+    }
+
+    #[test]
+    fn parse_acct_reply_refuses_every_wrong_length() {
+        let valid = b"\x00\x02\x00\x01\x01hid";
+        for len in 0..valid.len() {
+            assert!(AcctReply::parse(&valid[..len]).is_err(), "length {len}");
+        }
+        assert!(AcctReply::parse(b"\x00\x02\x00\x01\x01hid!").is_err());
+        assert!(AcctReply::parse(b"\xff\xff\xff\xff\x01").is_err());
+        // The old field order: status first.
+        assert!(AcctReply::parse(b"\x01\x00\x02\x00\x00hi").is_err());
     }
 
     #[test]
@@ -645,5 +611,22 @@ mod tests {
             }
             _ => panic!("expected Error for unknown status"),
         }
+    }
+
+    /// Each field, each argument and the argument count take 255, not 256.
+    #[test]
+    fn build_acct_request_limits_every_field() {
+        let build = |lens: [usize; 3], args: &[String]| {
+            let [user, port, rem_addr] = lens.map(|len| vec![b'x'; len]);
+            build_acct_request(ACCT_FLAG_START, 6, 0, 2, 1, &user, &port, &rem_addr, args)
+        };
+        let body = build([255; 3], &vec!["x".repeat(255); 255]).unwrap();
+        assert_eq!(body[5..9], [255; 4]);
+        assert_eq!(body.len(), 9 + 255 + 3 * 255 + 255 * 255);
+        for lens in [[256, 0, 0], [0, 256, 0], [0, 0, 256]] {
+            assert!(build(lens, &[]).is_err(), "lengths {lens:?}");
+        }
+        assert!(build([0; 3], &["x".repeat(256)]).is_err());
+        assert!(build([0; 3], &vec!["x".to_string(); 256]).is_err());
     }
 }

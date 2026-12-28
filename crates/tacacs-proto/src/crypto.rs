@@ -11,8 +11,6 @@
 //! | Control | Family | Status | Validated | Primary Functions |
 //! |---------|--------|--------|-----------|-------------------|
 //! | SC-12 | System and Communications Protection | Implemented | 2026-01-31 | See functions below |
-//! | SC-13 | System and Communications Protection | Implemented | 2026-01-31 | See functions below |
-//! | SC-8 | System and Communications Protection | Implemented | 2026-01-31 | See functions below |
 //!
 //! <details>
 //! <summary><b>Validation Metadata (JSON)</b></summary>
@@ -25,7 +23,7 @@
 //!   "control_families": [
 //!     "SC"
 //!   ],
-//!   "total_controls": 3,
+//!   "total_controls": 1,
 //!   "file_path": "crates/tacacs-proto/src/crypto.rs"
 //! }
 //! ```
@@ -38,52 +36,47 @@
 //! **MD5 is cryptographically broken and provides only obfuscation, not encryption.**
 //!
 //! ## Important:
-//! - **TLS 1.3 is mandatory** for production deployments to provide actual encryption
-//! - The `--forbid-unencrypted` flag should be enabled to reject unobfuscated packets
-//! - MD5 obfuscation is applied as defense-in-depth even when TLS is enabled
-//! - Legacy plaintext listeners should only be used for migration scenarios
+//! - Obfuscation belongs to the legacy transport only. Over TLS it is not applied:
+//!   RFC 9887 §4 says that peers MUST NOT use it there.
+//! - TLS 1.3 provides actual encryption and is the transport for production
+//! - Legacy listeners should only be used for migration scenarios
 //!
 //! ## Mitigation:
-//! 1. Always use TLS 1.3 for all TACACS+ connections (enforced by default)
-//! 2. Use `--forbid-unencrypted` to reject packets without obfuscation
+//! 1. Use TLS 1.3 for TACACS+ connections wherever the NAD supports it
+//! 2. A packet with `TAC_PLUS_UNENCRYPTED_FLAG` set is refused on the legacy
+//!    transport, so a body is never accepted or sent without obfuscation there
 //! 3. Migrate legacy NADs to TLS-capable versions when possible
 //!
 //! # NIST SP 800-53 Security Controls
 //!
-//! This module implements the following NIST security controls:
-//!
-//! - **SC-8 (Transmission Confidentiality)**: Implements TACACS+ body
-//!   obfuscation using MD5-based pad generation and XOR. Note: This is
-//!   legacy obfuscation, not encryption. TLS 1.3 provides actual encryption.
-//!
-//! - **SC-13 (Cryptographic Protection)**: Uses MD5 for legacy protocol
-//!   compatibility per RFC 8907. The obfuscation is applied as defense-in-depth
-//!   even when TLS is enabled.
+//! This module implements the following NIST security control:
 //!
 //! - **SC-12 (Cryptographic Key Establishment)**: Enforces minimum secret
 //!   length (8 bytes) for obfuscation keys.
+//!
+//! MD5 is here only for compatibility with RFC 8907. It does not satisfy SC-8 or
+//! SC-13: the legacy transport has neither confidentiality nor integrity protection.
 
 use crate::FLAG_UNENCRYPTED;
 use crate::header::Header;
-#[cfg(not(feature = "legacy-md5"))]
-use anyhow::bail;
 use anyhow::{Result, anyhow, bail};
 #[cfg(feature = "legacy-md5")]
 use md5::{Digest, Md5};
+#[cfg(feature = "legacy-md5")]
 use zeroize::Zeroizing;
 
 /// Apply TACACS+ body obfuscation (encrypt or decrypt).
 ///
+/// A header with `TAC_PLUS_UNENCRYPTED_FLAG` set is an error, and the body stays
+/// as it was. Such a packet has no place on the legacy transport (RFC 8907 §4.5),
+/// and a TLS packet must not get here (RFC 9887 §4).
+///
 /// # NIST Controls
-/// - **SC-8 (Transmission Confidentiality)**: Obfuscates packet body using
-///   MD5-based pad generation and XOR operation.
 /// - **SC-12 (Cryptographic Key Establishment)**: Enforces minimum secret
 ///   length requirement.
-/// - **SC-13 (Cryptographic Protection)**: Uses MD5 for legacy compatibility;
-///   actual encryption is provided by TLS 1.3.
 pub fn apply_body_crypto(header: &Header, body: &mut [u8], secret: Option<&[u8]>) -> Result<()> {
     if header.flags & FLAG_UNENCRYPTED != 0 {
-        return Ok(());
+        bail!("obfuscation refused for a TACACS+ packet with TAC_PLUS_UNENCRYPTED_FLAG set");
     }
 
     let secret = secret.ok_or_else(|| anyhow!("encrypted TACACS+ body but no secret provided"))?;
@@ -97,6 +90,7 @@ pub fn apply_body_crypto(header: &Header, body: &mut [u8], secret: Option<&[u8]>
 
     #[cfg(not(feature = "legacy-md5"))]
     {
+        let _ = body; // stays as it is: without MD5 there is no transform
         bail!("legacy TACACS+ obfuscation is disabled (legacy-md5 feature off)");
     }
 
@@ -148,15 +142,31 @@ mod tests {
     }
 
     #[test]
-    fn crypto_skips_unencrypted_flag() {
+    fn crypto_refuses_unencrypted_flag() {
         let header = make_header(12345, crate::VERSION, 1, FLAG_UNENCRYPTED);
         let mut body = vec![0x01, 0x02, 0x03, 0x04];
         let original = body.clone();
 
         let result = apply_body_crypto(&header, &mut body, Some(b"testsecret"));
-        assert!(result.is_ok());
-        // Body should be unchanged when UNENCRYPTED flag is set
+        assert!(result.is_err());
         assert_eq!(body, original);
+    }
+
+    /// Pad computed independently with Python's hashlib, per RFC 8907 §4.5.
+    #[cfg(feature = "legacy-md5")]
+    #[test]
+    fn crypto_matches_known_answer() {
+        let header = make_header(0x1234_5678, crate::VERSION, 1, 0);
+        let mut body = vec![0u8; 20];
+
+        apply_body_crypto(&header, &mut body, Some(b"testsecret123")).unwrap();
+        assert_eq!(
+            body,
+            [
+                0x9f, 0xc0, 0xd4, 0x0b, 0x0a, 0x2e, 0xbf, 0xcd, 0x27, 0x7c, 0x7f, 0x5d, 0xad, 0xd3,
+                0x88, 0xde, 0xd1, 0x9c, 0xf8, 0x1c
+            ]
+        );
     }
 
     #[test]

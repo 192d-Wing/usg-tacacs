@@ -62,14 +62,14 @@
 //!   allowing re-authentication for privilege escalation (enable mode).
 
 use crate::client::{Session, TacacsClient};
-use anyhow::{Context, Result, bail};
+use crate::packet::{FieldReader, ReplyBody, length_u8, length_u16};
+use anyhow::{Result, bail};
 use bytes::{BufMut, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, instrument};
 use usg_tacacs_proto::{
     AUTHEN_STATUS_ERROR, AUTHEN_STATUS_FAIL, AUTHEN_STATUS_GETDATA, AUTHEN_STATUS_GETPASS,
     AUTHEN_STATUS_GETUSER, AUTHEN_STATUS_PASS, AUTHEN_TYPE_ASCII, AUTHEN_TYPE_CHAP,
-    AUTHEN_TYPE_PAP, TYPE_AUTHEN, VERSION,
+    AUTHEN_TYPE_PAP, TYPE_AUTHEN,
 };
 
 /// Authentication action: login.
@@ -157,13 +157,10 @@ impl TacacsClient {
             b"", // port
             b"", // rem_addr
             password.as_bytes(),
-        );
+        )?;
 
-        // Send request (no secret - TLS provides encryption)
-        send_authen_packet(&mut self.writer, &session, &body).await?;
-
-        // Read reply
-        let reply = recv_authen_reply(&mut self.reader).await?;
+        // No secret: TLS provides the encryption
+        let reply: AuthenReply = self.exchange(&session, &body).await?;
 
         debug!(status = reply.status, "received authentication reply");
 
@@ -206,10 +203,9 @@ impl TacacsClient {
             b"",
             b"",
             &data,
-        );
+        )?;
 
-        send_authen_packet(&mut self.writer, &session, &body).await?;
-        let reply = recv_authen_reply(&mut self.reader).await?;
+        let reply: AuthenReply = self.exchange(&session, &body).await?;
 
         debug!(status = reply.status, "received CHAP authentication reply");
 
@@ -246,12 +242,10 @@ impl TacacsClient {
             b"",
             b"",
             b"",
-        );
+        )?;
 
-        send_authen_packet(&mut self.writer, &session, &body).await?;
+        let reply: AuthenReply = self.exchange(&session, &body).await?;
         session.advance_after_request();
-
-        let reply = recv_authen_reply(&mut self.reader).await?;
         session.advance_after_reply();
 
         debug!(status = reply.status, "received ASCII authentication reply");
@@ -274,12 +268,10 @@ impl TacacsClient {
         session: &mut Session,
         user_msg: &[u8],
     ) -> Result<AuthenResult> {
-        let body = build_authen_continue(user_msg, b"", 0);
+        let body = build_authen_continue(user_msg, b"", 0)?;
 
-        send_authen_continue(&mut self.writer, session, &body).await?;
+        let reply: AuthenReply = self.exchange(session, &body).await?;
         session.advance_after_request();
-
-        let reply = recv_authen_reply(&mut self.reader).await?;
         session.advance_after_reply();
 
         debug!(status = reply.status, "received continue reply");
@@ -323,10 +315,9 @@ impl TacacsClient {
             b"",
             b"",
             password.as_bytes(),
-        );
+        )?;
 
-        send_authen_packet(&mut self.writer, &session, &body).await?;
-        let reply = recv_authen_reply(&mut self.reader).await?;
+        let reply: AuthenReply = self.exchange(&session, &body).await?;
 
         debug!(
             status = reply.status,
@@ -348,64 +339,36 @@ fn build_authen_start(
     port: &[u8],
     rem_addr: &[u8],
     data: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut buf = BytesMut::new();
 
     buf.put_u8(action);
     buf.put_u8(priv_lvl);
     buf.put_u8(authen_type);
     buf.put_u8(service);
-    buf.put_u8(user.len() as u8);
-    buf.put_u8(port.len() as u8);
-    buf.put_u8(rem_addr.len() as u8);
-    buf.put_u8(data.len() as u8);
+    buf.put_u8(length_u8("user name", user.len())?);
+    buf.put_u8(length_u8("port", port.len())?);
+    buf.put_u8(length_u8("remote address", rem_addr.len())?);
+    buf.put_u8(length_u8("data", data.len())?);
     buf.extend_from_slice(user);
     buf.extend_from_slice(port);
     buf.extend_from_slice(rem_addr);
     buf.extend_from_slice(data);
 
-    buf.to_vec()
+    Ok(buf.to_vec())
 }
 
 /// Build an authentication CONTINUE packet body.
-fn build_authen_continue(user_msg: &[u8], data: &[u8], flags: u8) -> Vec<u8> {
+fn build_authen_continue(user_msg: &[u8], data: &[u8], flags: u8) -> Result<Vec<u8>> {
     let mut buf = BytesMut::new();
 
-    buf.put_u16(user_msg.len() as u16);
-    buf.put_u16(data.len() as u16);
+    buf.put_u16(length_u16("user message", user_msg.len())?);
+    buf.put_u16(length_u16("data", data.len())?);
     buf.put_u8(flags);
     buf.extend_from_slice(user_msg);
     buf.extend_from_slice(data);
 
-    buf.to_vec()
-}
-
-/// Send an authentication START packet.
-async fn send_authen_packet<W>(writer: &mut W, session: &Session, body: &[u8]) -> Result<()>
-where
-    W: AsyncWriteExt + Unpin,
-{
-    let mut header = [0u8; 12];
-    header[0] = VERSION;
-    header[1] = TYPE_AUTHEN;
-    header[2] = session.seq_no;
-    header[3] = 0; // flags - no obfuscation needed with TLS
-    header[4..8].copy_from_slice(&session.session_id.to_be_bytes());
-    header[8..12].copy_from_slice(&(body.len() as u32).to_be_bytes());
-
-    writer.write_all(&header).await.context("writing header")?;
-    writer.write_all(body).await.context("writing body")?;
-    writer.flush().await.context("flushing")?;
-
-    Ok(())
-}
-
-/// Send an authentication CONTINUE packet.
-async fn send_authen_continue<W>(writer: &mut W, session: &Session, body: &[u8]) -> Result<()>
-where
-    W: AsyncWriteExt + Unpin,
-{
-    send_authen_packet(writer, session, body).await
+    Ok(buf.to_vec())
 }
 
 /// Authentication reply from server.
@@ -417,63 +380,29 @@ struct AuthenReply {
     data: Vec<u8>,
 }
 
-/// Maximum body length for authentication replies (256 KB).
-///
-/// # NIST Controls
-/// - **SI-10 (Information Input Validation)**: Prevents allocation of excessively large buffers
-const MAX_BODY_LEN: usize = 262_144;
+impl ReplyBody for AuthenReply {
+    const PACKET_TYPE: u8 = TYPE_AUTHEN;
 
-/// Receive an authentication reply.
-async fn recv_authen_reply<R>(reader: &mut R) -> Result<AuthenReply>
-where
-    R: AsyncReadExt + Unpin,
-{
-    // Read header
-    let mut header = [0u8; 12];
-    reader
-        .read_exact(&mut header)
-        .await
-        .context("reading reply header")?;
+    /// Parse the body of an authentication reply.
+    ///
+    /// RFC 8907 §5.2: status, flags, `server_msg` length, data length, then the fields.
+    fn parse(body: &[u8]) -> Result<Self> {
+        let mut fields = FieldReader::new(body);
+        let status = fields.u8()?;
+        let flags = fields.u8()?;
+        let server_msg_len = fields.length()?;
+        let data_len = fields.length()?;
+        let server_msg = fields.text(server_msg_len)?;
+        let data = fields.bytes(data_len)?.to_vec();
+        fields.finish()?;
 
-    let length = u32::from_be_bytes([header[8], header[9], header[10], header[11]]) as usize;
-
-    if length > MAX_BODY_LEN {
-        bail!(
-            "authentication reply body length {} exceeds maximum {}",
-            length,
-            MAX_BODY_LEN
-        );
+        Ok(Self {
+            status,
+            flags,
+            server_msg,
+            data,
+        })
     }
-
-    // Read body (no decryption needed - TLS handles security)
-    let mut body = vec![0u8; length];
-    reader
-        .read_exact(&mut body)
-        .await
-        .context("reading reply body")?;
-
-    if body.len() < 6 {
-        bail!("authentication reply too short");
-    }
-
-    let status = body[0];
-    let flags = body[1];
-    let server_msg_len = u16::from_be_bytes([body[2], body[3]]) as usize;
-    let data_len = u16::from_be_bytes([body[4], body[5]]) as usize;
-
-    if body.len() < 6 + server_msg_len + data_len {
-        bail!("authentication reply truncated");
-    }
-
-    let server_msg = String::from_utf8_lossy(&body[6..6 + server_msg_len]).to_string();
-    let data = body[6 + server_msg_len..6 + server_msg_len + data_len].to_vec();
-
-    Ok(AuthenReply {
-        status,
-        flags,
-        server_msg,
-        data,
-    })
 }
 
 /// Parse authentication reply into result enum.
@@ -522,7 +451,8 @@ mod tests {
             b"tty0",
             b"192.168.1.1",
             b"password",
-        );
+        )
+        .unwrap();
 
         assert_eq!(body[0], ACTION_LOGIN);
         assert_eq!(body[1], 0); // priv_lvl
@@ -545,7 +475,8 @@ mod tests {
             b"",
             b"",
             b"",
-        );
+        )
+        .unwrap();
 
         assert_eq!(body[4], 0); // user len = 0
         assert_eq!(body[7], 0); // data len = 0
@@ -553,7 +484,7 @@ mod tests {
 
     #[test]
     fn build_authen_continue_with_password() {
-        let body = build_authen_continue(b"mypassword", b"", 0);
+        let body = build_authen_continue(b"mypassword", b"", 0).unwrap();
 
         let user_msg_len = u16::from_be_bytes([body[0], body[1]]);
         assert_eq!(user_msg_len, 10);
@@ -562,6 +493,25 @@ mod tests {
         assert_eq!(data_len, 0);
 
         assert_eq!(body[4], 0); // flags
+    }
+
+    #[test]
+    fn parse_authen_reply_reads_every_field() {
+        let reply = AuthenReply::parse(b"\x05\x01\x00\x02\x00\x03hiabc").unwrap();
+        assert_eq!(reply.status, AUTHEN_STATUS_GETPASS);
+        assert_eq!(reply.flags, 0x01);
+        assert_eq!(reply.server_msg, "hi");
+        assert_eq!(reply.data, b"abc");
+    }
+
+    #[test]
+    fn parse_authen_reply_refuses_every_wrong_length() {
+        let valid = b"\x01\x00\x00\x02\x00\x03hiabc";
+        for len in 0..valid.len() {
+            assert!(AuthenReply::parse(&valid[..len]).is_err(), "length {len}");
+        }
+        assert!(AuthenReply::parse(b"\x01\x00\x00\x02\x00\x03hiabc!").is_err());
+        assert!(AuthenReply::parse(b"\x01\x00\xff\xff\xff\xffhiabc").is_err());
     }
 
     #[test]
@@ -625,5 +575,32 @@ mod tests {
             AuthenResult::GetUser { prompt } => assert_eq!(prompt, "Username: "),
             _ => panic!("expected GetUser"),
         }
+    }
+
+    /// Each START field takes 255 bytes, and one more is an error.
+    #[test]
+    fn build_authen_start_limits_every_field() {
+        let build = |lens: [usize; 4]| {
+            let [user, port, rem_addr, data] = lens.map(|len| vec![b'x'; len]);
+            build_authen_start(1, 0, AUTHEN_TYPE_PAP, 1, &user, &port, &rem_addr, &data)
+        };
+        let body = build([255; 4]).unwrap();
+        assert_eq!(body[4..8], [255; 4]);
+        assert_eq!(body.len(), 8 + 4 * 255);
+        for field in 0..4 {
+            let mut lens = [0; 4];
+            lens[field] = 256;
+            assert!(build(lens).is_err(), "field {field}");
+        }
+    }
+
+    #[test]
+    fn build_authen_continue_limits_both_fields() {
+        let (fits, too_long) = (vec![b'x'; 65_535], vec![b'x'; 65_536]);
+        let body = build_authen_continue(&fits, &fits, 0).unwrap();
+        assert_eq!(body[..4], [255; 4]);
+        assert_eq!(body.len(), 5 + 2 * 65_535);
+        assert!(build_authen_continue(&too_long, b"", 0).is_err());
+        assert!(build_authen_continue(b"", &too_long, 0).is_err());
     }
 }

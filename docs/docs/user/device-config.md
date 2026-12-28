@@ -55,7 +55,11 @@ Example server-side declaration:
 5. Declare the exact certificate identity in typed YAML.
 6. Capture the lab handshake and verify TLS 1.3, mutual authentication, peer
    identity, and absence of downgrade.
-7. Complete the same AAA failure and accounting tests as legacy onboarding.
+7. Verify that the device sets `TAC_PLUS_UNENCRYPTED_FLAG` in every packet, as
+   RFC 9887 section 4 requires. The server refuses a packet without it with an
+   ERROR and closes the connection. The audit event `packet_refused` with the
+   reason `unencrypted-flag-missing` identifies such a device.
+8. Complete the same AAA failure and accounting tests as legacy onboarding.
 
 ```yaml
 - name: tls-nad-001
@@ -67,6 +71,10 @@ Example server-side declaration:
 ```
 
 Do not reuse a shared-secret example and label it TLS.
+
+A device that does not set the flag cannot use the TLS listener, and no setting
+allows it. Ask the vendor for a release that follows RFC 9887, or use legacy
+TACACS+ on a protected network.
 
 ## Required validation
 

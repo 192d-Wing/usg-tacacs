@@ -83,6 +83,10 @@ order unless the release notes specify otherwise:
 5. Run a synthetic test against every enabled transport.
 6. Observe error rates and audit continuity for the approved soak period.
 
+An upgrade of the TLS workload from 0.83.0 or earlier must include every host
+with the OpenSSH helpers in the same window, because mixed versions deny logins.
+Follow [the upgrade steps](../tls.md#upgrading-from-0830-or-earlier).
+
 Application rollback must not automatically reverse a database migration.
 Retain forensic tables and JIT rows. If the previous binary is not compatible
 with the migrated schema, follow the release-specific recovery procedure.

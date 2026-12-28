@@ -182,7 +182,6 @@ See [SECURITY_CONTROLS.md](SECURITY_CONTROLS.md) for comprehensive NIST control 
 
 **Required for Production**:
 - Enable TLS 1.3 on TCP/300 (`--listen-tls`)
-- Use `--forbid-unencrypted` flag (default: true)
 - Configure client certificate allowlists (CN or SAN)
 - Use strong TACACS+ shared secrets (min 8 chars) for legacy support
 - Enable session limits (`--max-connections-per-ip`)
@@ -195,12 +194,16 @@ See [SECURITY_CONTROLS.md](SECURITY_CONTROLS.md) for comprehensive NIST control 
 - Enable audit logging with UTC timestamps
 - Use EST (RFC 7030) for automated certificate rotation
 
+The handling of `TAC_PLUS_UNENCRYPTED_FLAG` is not a setting. The TLS listener
+requires the flag and the legacy listener refuses it. Releases after 0.83.0 no
+longer have the `--forbid-unencrypted` option, which never had an effect; the
+server does not start with it. See [TLS and trust](docs/tls.md#upgrading-from-0830-or-earlier).
+
 **Avoid**:
 - Legacy TACACS+ on TCP/49 without TLS (use for backward compatibility only)
 - Plain LDAP authentication (use LDAPS)
 - Reusing TACACS+ shared secrets
 - Empty or weak shared secrets
-- Disabling `--forbid-unencrypted`
 
 ## Security Testing
 
@@ -215,8 +218,8 @@ See [SECURITY_CONTROLS.md](SECURITY_CONTROLS.md) for comprehensive NIST control 
 
 1. **MD5 Usage for TACACS+ Obfuscation**
    - **Status**: Acceptable - RFC 8907 requirement
-   - **Mitigation**: TLS 1.3 mandatory, MD5 only for XOR pad generation
-   - **Context**: Not used for password hashing or authentication
+   - **Mitigation**: Used on the legacy TCP/49 listener only and never over TLS (RFC 9887 section 4). Move NADs to TLS where they support it; otherwise protect TCP/49 with network controls or IPsec
+   - **Context**: Obfuscation gives neither confidentiality nor integrity. MD5 is also part of the CHAP response (RFC 1994). It is not used for password hashing
 
 2. **LDAP Group Enumeration**
    - **Status**: By design - required for authorization
@@ -238,7 +241,6 @@ usg-tacacs-server \
   --client-ca /etc/tacacs/client-ca.crt \
   --tls-allowed-client-san "device01.example.com" \
   --tls-allowed-client-san "device02.example.com" \
-  --forbid-unencrypted \
   --max-connections-per-ip 10 \
   --policy /etc/tacacs/policy.json
 ```

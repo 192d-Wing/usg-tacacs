@@ -50,6 +50,7 @@
 use clap::Parser;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Configuration for connecting to a TACACS+ server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,7 +73,8 @@ pub struct Config {
     #[serde(default)]
     pub client_key: Option<PathBuf>,
 
-    /// Connection timeout in seconds.
+    /// Time limit in seconds, at least 1: for connecting, TLS handshake included,
+    /// and again for each request. 0 is refused; it does not mean "no limit".
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
 }
@@ -86,6 +88,20 @@ fn default_timeout() -> u64 {
 }
 
 impl Config {
+    /// Time limit for connecting and for each request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for 0, whether it comes from the command line, the
+    /// environment or a file.
+    pub fn timeout(&self) -> anyhow::Result<Duration> {
+        anyhow::ensure!(
+            self.timeout_secs > 0,
+            "timeout must be at least 1 second; 0 does not mean \"no limit\""
+        );
+        Ok(Duration::from_secs(self.timeout_secs))
+    }
+
     /// Load configuration from a JSON file.
     pub fn from_file(path: &PathBuf) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)
@@ -130,7 +146,10 @@ pub struct CommonArgs {
     #[arg(long, env = "TACACS_CLIENT_KEY")]
     pub client_key: Option<PathBuf>,
 
-    /// Connection timeout in seconds.
+    /// Time limit in seconds, at least 1 (0 is refused).
+    ///
+    /// It applies to connecting, TLS handshake included, and again to each request.
+    /// When it is reached, the helper ends with an error and grants nothing.
     #[arg(long, default_value = "30", env = "TACACS_TIMEOUT")]
     pub timeout: u64,
 
@@ -178,6 +197,14 @@ mod tests {
         let config: Config = serde_json::from_str(json).unwrap();
         assert_eq!(config.port, 300);
         assert_eq!(config.timeout_secs, 30);
+        assert_eq!(config.timeout().unwrap(), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn zero_timeout_is_refused() {
+        let json = r#"{"server": "192.0.2.1", "ca_cert": "/tmp/ca.pem", "timeout_secs": 0}"#;
+        let config: Config = serde_json::from_str(json).unwrap();
+        assert!(config.timeout().is_err());
     }
 
     #[test]
