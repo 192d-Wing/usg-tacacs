@@ -144,7 +144,7 @@ pub struct Args {
     #[arg(long, value_name = "CA_PEM", num_args = 0..)]
     pub tls_trust_root: Vec<PathBuf>,
 
-    /// Shared secret for TACACS+ body obfuscation (required for legacy, recommended otherwise).
+    /// Shared secret for TACACS+ body obfuscation (legacy listener only; not used over TLS).
     ///
     /// **Security Note**: Prefer --secret-file or TACACS_SECRET env var over CLI argument
     /// to avoid exposing secrets in process listings.
@@ -157,10 +157,6 @@ pub struct Args {
     /// Takes precedence over --secret and TACACS_SECRET if specified.
     #[arg(long)]
     pub secret_file: Option<PathBuf>,
-
-    /// Reject UNENCRYPTED TACACS+ packets when a secret is configured, even over TLS.
-    #[arg(long)]
-    pub forbid_unencrypted: bool,
 
     /// Separate PSK for TLS; must not match the TACACS+ obfuscation secret.
     #[arg(long)]
@@ -1042,6 +1038,14 @@ mod tests {
 
     // ==================== parse_user_password Tests ====================
 
+    /// The option never had an effect. A start that still uses it must fail
+    /// instead of ignoring it.
+    #[test]
+    fn removed_forbid_unencrypted_is_an_unknown_argument() {
+        let err = Args::try_parse_from(["usg-tacacs-server", "--forbid-unencrypted"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
+
     #[test]
     fn parse_user_password_valid() {
         let result = parse_user_password("admin:secret123");
@@ -1323,7 +1327,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -1450,7 +1453,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: vec![
                 ("admin".into(), "secret1".into()),
@@ -1581,7 +1583,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: vec![("admin".into(), "secret".into())],
             user_password_file: None,
@@ -1709,7 +1710,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: vec![("admin".into(), "secret".into())],
             user_password_file: Some(file.path().to_path_buf()),
@@ -1838,7 +1838,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: Some(file.path().to_path_buf()),
@@ -1966,7 +1965,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -2198,7 +2196,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: Some("cli-secret".into()), // Should be ignored
             secret_file: Some(file.path().to_path_buf()),
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -2323,7 +2320,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: Some("cli-secret".into()),
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -2448,7 +2444,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -2578,7 +2573,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,

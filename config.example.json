@@ -16,7 +16,6 @@
       "secret": "CHANGE-ME-GENERATE-WITH-openssl-rand-base64-32"
     }
   ],
-  "forbid_unencrypted": true,
   "tls_psk": null,
   "allow_static_credentials": true,
   "user_password": [],

@@ -89,7 +89,10 @@ jobs:
 
   build-release:
     name: Build (Release)
-    runs-on: ubuntu-latest
+    # Optimised builds of aws-lc-fips-sys 0.13.x fail with GCC 14 and later, which
+    # ubuntu-latest now has. ubuntu-24.04 has GCC 13. Return to ubuntu-latest once
+    # aws-lc-fips-sys is 0.14 or later.
+    runs-on: ubuntu-24.04
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/checkout@v7
@@ -258,7 +261,10 @@ jobs:
 
   benchmark:
     name: Benchmarks
-    runs-on: ubuntu-latest
+    # Optimised builds of aws-lc-fips-sys 0.13.x fail with GCC 14 and later, which
+    # ubuntu-latest now has. ubuntu-24.04 has GCC 13. Return to ubuntu-latest once
+    # aws-lc-fips-sys is 0.14 or later.
+    runs-on: ubuntu-24.04
     if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7

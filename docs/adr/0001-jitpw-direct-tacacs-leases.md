@@ -26,7 +26,7 @@ authorized JITPW workload certificate may create, inspect, or revoke leases.
 ICAM is authoritative for the administrator identity. JITPW obtains the EID from
 the authenticated ICAM assertion, converts it to lowercase ASCII, and sends it as
 `eid`. Users and client software cannot override this value. The same lowercase
-EID, for example `john.e.willman3.mil`, is submitted to TACACS by the network
+EID, for example `alex.q.example1.mil`, is submitted to TACACS by the network
 device.
 
 A lease is bound to all of the following:

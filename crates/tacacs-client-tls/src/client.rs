@@ -41,21 +41,28 @@
 //! - **Reference:** [SC-8](../../../docs/NIST-CONTROLS-MAPPING.md#sc-8-transmission-confidentiality-and-integrity)
 //!
 //! ### SC-23: Session Authenticity
-//! - **Implementation:** Atomic session ID generation, prevents session hijacking
-//! - **Evidence:** Session ID counter with unique per-connection identifiers
+//! - **Implementation:** Atomic session ID generation, and every reply must match its request
+//! - **Evidence:** Session ID counter with unique per-connection identifiers; `exchange` closes
+//!   the connection after a reply that does not match
 //! - **Reference:** [SC-23](../../../docs/NIST-CONTROLS-MAPPING.md#sc-23-session-authenticity)
 
+use crate::packet::{ReplyBody, recv_reply_body, send_request};
 use crate::tls::TlsClientConfig;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
-use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
+use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
-use tracing::{debug, instrument};
+use tracing::{debug, instrument, warn};
 
 /// Default TACACS+ TLS port per RFC 9887.
 pub const DEFAULT_PORT: u16 = 300;
+
+/// Longest wait for the TLS close after a failed exchange.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A TLS-secured TACACS+ client connection.
 ///
@@ -67,6 +74,12 @@ pub const DEFAULT_PORT: u16 = 300;
 /// - Uses TLS 1.3 exclusively (no MD5 obfuscation)
 /// - Supports mutual TLS for client authentication
 /// - All packet payloads are protected by TLS encryption
+/// - Every packet carries `TAC_PLUS_UNENCRYPTED_FLAG`, and a reply without it is
+///   refused (RFC 9887 §4)
+///
+/// After a refused or malformed reply, a failed exchange or an exchange that the caller
+/// abandoned, the client returns an error for every further call. Connect again
+/// for a new attempt; the client never retries and has no other transport.
 ///
 /// # Example
 ///
@@ -83,9 +96,13 @@ pub const DEFAULT_PORT: u16 = 300;
 /// let result = client.authenticate_pap("alice", "password123").await?;
 /// ```
 pub struct TacacsClient {
-    pub(crate) reader: ReadHalf<TlsStream<TcpStream>>,
-    pub(crate) writer: WriteHalf<TlsStream<TcpStream>>,
+    reader: ReadHalf<TlsStream<TcpStream>>,
+    writer: WriteHalf<TlsStream<TcpStream>>,
     session_counter: AtomicU32,
+    /// False while an exchange is open and after one that did not finish.
+    usable: bool,
+    /// Time limit for one exchange, if the caller has set one.
+    exchange_timeout: Option<Duration>,
 }
 
 impl TacacsClient {
@@ -128,6 +145,8 @@ impl TacacsClient {
             reader,
             writer,
             session_counter: AtomicU32::new(1),
+            usable: true,
+            exchange_timeout: None,
         })
     }
 
@@ -136,10 +155,97 @@ impl TacacsClient {
         self.session_counter.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// Limit the time of every later exchange, from the request to its reply.
+    ///
+    /// Without this call an exchange waits as long as the server keeps the
+    /// connection open, because a server may take long over an interactive login.
+    /// An exchange that reaches the limit is an error, and the client is unusable
+    /// after it. `connect` has no limit of its own either: put it in a timeout.
+    pub fn set_exchange_timeout(&mut self, limit: Duration) {
+        self.exchange_timeout = Some(limit);
+    }
+
+    /// Send one request and return its parsed reply.
+    ///
+    /// The time limit is the one from [`Self::set_exchange_timeout`]. A caller that
+    /// drops the future leaves the client unusable, so a late reply can never
+    /// answer a later request.
+    ///
+    /// # Errors
+    ///
+    /// Any failure closes the connection, a malformed reply body included (RFC 8907
+    /// §4.5 with §4.4, RFC 9887 §3.2). A reply without the flag gives
+    /// [`usg_tacacs_proto::UnencryptedFlagMissing`].
+    ///
+    /// # NIST Controls
+    /// - **SC-23 (Session Authenticity)**: Only the reply to this request is accepted
+    pub(crate) async fn exchange<R: ReplyBody>(
+        &mut self,
+        session: &Session,
+        body: &[u8],
+    ) -> Result<R> {
+        ensure!(self.usable, "connection is closed after a failed exchange");
+        // RFC 8907 §4.1: the client sends odd sequence numbers, and they do not wrap.
+        ensure!(
+            session.seq_no % 2 == 1 && session.seq_no != u8::MAX,
+            "sequence number {} cannot start an exchange",
+            session.seq_no
+        );
+        self.usable = false;
+        let limit = self.exchange_timeout;
+        let pending = self.send_and_receive(session, body);
+        let result = match limit {
+            Some(limit) => timeout(limit, pending)
+                .await
+                .context("time limit for the exchange reached")
+                .flatten(),
+            None => pending.await,
+        };
+        match result {
+            Ok(reply) => {
+                self.usable = true;
+                Ok(reply)
+            }
+            Err(err) => {
+                // RFC 9887 §4: a client that refuses a reply SHOULD log it.
+                warn!(packet_type = R::PACKET_TYPE, seq = session.seq_no,
+                    session = session.session_id, error = %format_args!("{err:#}"),
+                    "TACACS+ exchange failed; closing connection");
+                self.close().await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn send_and_receive<R: ReplyBody>(
+        &mut self,
+        session: &Session,
+        body: &[u8],
+    ) -> Result<R> {
+        send_request(&mut self.writer, R::PACKET_TYPE, session, body).await?;
+        let reply = recv_reply_body(&mut self.reader, R::PACKET_TYPE, session).await?;
+        R::parse(&reply)
+    }
+
+    /// Send the TLS and TCP close.
+    ///
+    /// RFC 8907 §10.5.2: a client that sees a wrong flag MUST close the TCP session.
+    async fn close(&mut self) {
+        match timeout(CLOSE_TIMEOUT, self.writer.shutdown()).await {
+            Ok(Ok(())) => debug!("connection closed"),
+            Ok(Err(err)) => debug!(error = %err, "connection close failed"),
+            Err(_) => debug!("connection close timed out"),
+        }
+    }
+
     /// Get mutable references to the underlying reader and writer.
     ///
     /// This is useful for advanced use cases where you need direct access
     /// to send/receive TACACS+ packets using the protocol library.
+    ///
+    /// Use `usg_tacacs_proto::Transport::Tls` with that library, and set
+    /// `TAC_PLUS_UNENCRYPTED_FLAG` in every header that you write yourself
+    /// (RFC 9887 §4). The reply checks of the client do not apply here.
     pub fn split(
         &mut self,
     ) -> (
@@ -150,11 +256,15 @@ impl TacacsClient {
     }
 
     /// Get the reader half for receiving packets.
+    ///
+    /// Packets must be read with `usg_tacacs_proto::Transport::Tls`; see [`Self::split`].
     pub fn reader(&mut self) -> &mut ReadHalf<TlsStream<TcpStream>> {
         &mut self.reader
     }
 
     /// Get the writer half for sending packets.
+    ///
+    /// Packets must have `TAC_PLUS_UNENCRYPTED_FLAG` set; see [`Self::split`].
     pub fn writer(&mut self) -> &mut WriteHalf<TlsStream<TcpStream>> {
         &mut self.writer
     }

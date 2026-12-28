@@ -57,7 +57,9 @@ impl Header {
             version: self.version,
             packet_type: self.packet_type,
             seq_no: self.seq_no.wrapping_add(1),
-            flags: self.flags, // mirrors request flags; caller can override if needed
+            // Mirrors the request. The reply writers of the crate set the flags
+            // from the transport instead (RFC 9887 §4).
+            flags: self.flags,
             session_id: self.session_id,
             length,
         })

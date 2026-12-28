@@ -5,6 +5,11 @@
 > blanket compliance claim. Systemd/JSON references are historical. A new
 > assessment must map the current typed-YAML/Helm architecture and retain test
 > evidence for the exact release.
+>
+> The entries about `TAC_PLUS_UNENCRYPTED_FLAG`, MD5 obfuscation, the TLS
+> handshake limit and the TLS client (AU-2, AU-3, AU-12, SC-5, SC-8, SC-13,
+> SC-23, SI-10, SI-11) were checked against the code after 0.83.0 on 2026-12-27.
+> The rest was not checked again.
 
 **Document Version:** 1.0
 **Date:** 2026-01-07
@@ -167,6 +172,9 @@ This document maps the security controls implemented in **usg-tacacs** (a produc
 - Authorization: command, decision (allow/deny), rule ID, groups
 - Accounting: start/stop/watchdog, task ID, session ID
 - Connection: accept/reject, TLS handshake, certificate validation
+- Refused packet: `packet_refused` for a TLS packet without
+  `TAC_PLUS_UNENCRYPTED_FLAG` (`refuse_unflagged_packet` in `server.rs`; test
+  `tls_refusal_is_audited_without_peer_data`)
 - Policy: reload attempts, validation results
 
 ---
@@ -187,6 +195,10 @@ This document maps the security controls implemented in **usg-tacacs** (a produc
 - **Who:** Username (UTF-8 and binary support)
 - **Outcome:** Success/failure, rule ID, decision reason
 - **Context:** Session ID, sequence number, groups
+
+A `packet_refused` record has the peer address, session ID, packet type,
+sequence number, kind of reply and the reason `unencrypted-flag-missing`. Its
+user is empty, because the server refuses the packet before it reads the body.
 
 **Deployment prerequisite — Kubernetes (k3s / Cilium):** The Kubernetes
 LoadBalancer service must be configured with `externalTrafficPolicy: Local`.
@@ -258,6 +270,11 @@ section of the operations guide.
 - Shared secrets
 - LDAP bind credentials
 
+**Partial measure in the OpenSSH helpers:** `init_logging` in
+`crates/tacacs-openssh/src/lib.rs` escapes control characters and line breaks, so
+text from a peer cannot forge a log line. The helpers do not control access to the
+log or its deletion.
+
 ---
 
 ### AU-12: Audit Generation
@@ -274,6 +291,7 @@ section of the operations guide.
 - Authentication method execution
 - Authorization policy evaluation
 - Accounting record processing
+- Refusal of a TLS packet without `TAC_PLUS_UNENCRYPTED_FLAG`, recorded before the reply is sent
 - Session state transitions
 
 ---
@@ -455,6 +473,28 @@ section of the operations guide.
 
 ---
 
+### SC-5: Denial of Service Protection
+
+| Aspect | Implementation |
+|--------|----------------|
+| **Control** | The system limits the effects of denial of service events |
+| **Implementation** | TACACS-over-TLS listener: fixed limits on the TLS handshake and on the refusal of a packet |
+| **Code Location** | `crates/tacacs-server/src/server.rs` (`accept_tls`, `refuse_unflagged_packet`) |
+| **Configuration** | None; the limits are constants |
+
+**Evidence:**
+- A handshake that is not complete after 10 seconds is closed, and its place in
+  the per-IP connection limit is free again (tests `tls_handshake_has_a_time_limit`,
+  `tls_handshake_limit_holds_for_a_slow_sender`)
+- A packet without `TAC_PLUS_UNENCRYPTED_FLAG` is refused after its 12-byte
+  header, before memory for the body is allocated (test
+  `tls_refuses_clear_flag_before_the_body`)
+- Reply, close and discarded input of a refusal share a 2-second limit, and at
+  most 65,535 bytes are discarded (tests `tls_refusal_does_not_wait_for_the_body`,
+  `tls_refusal_discards_a_limited_amount`)
+
+---
+
 ### SC-7: Boundary Protection
 
 | Aspect | Implementation |
@@ -476,14 +516,18 @@ section of the operations guide.
 | Aspect | Implementation |
 |--------|----------------|
 | **Control** | The system protects the confidentiality and integrity of transmitted information |
-| **Implementation** | TLS 1.3 mandatory; TACACS+ obfuscation layer |
-| **Code Location** | `crates/tacacs-server/src/tls.rs`, `crates/tacacs-proto/src/crypto.rs` |
-| **Configuration** | TLS certificates, shared secrets |
+| **Implementation** | TLS 1.3 only, on the TACACS-over-TLS and management listeners and in the TLS client. The legacy listener on TCP/49 does not implement this control |
+| **Code Location** | `crates/tacacs-server/src/tls.rs`, `crates/tacacs-client-tls/src/tls.rs`, `crates/tacacs-client-tls/src/packet.rs` |
+| **Configuration** | TLS certificates |
 
 **Evidence:**
 - **TLS 1.3:** Modern cipher suites, forward secrecy
-- **No Fallback:** TLS 1.2 and earlier disabled
-- **Defense-in-Depth:** Obfuscation applied over TLS
+- **No Fallback:** These listeners and the client offer TLS 1.3 only, and the client has no other transport
+- **No Obfuscation over TLS:** TLS alone protects TACACS+ bodies, as RFC 9887 section 4 requires. Every packet
+  carries `TAC_PLUS_UNENCRYPTED_FLAG`, and both sides refuse one without it (tests
+  `tls_flag_decides_between_service_and_error`, `pass_reply_without_the_flag_ends_the_connection`)
+- **Legacy Obfuscation Does Not Count:** The MD5 obfuscation of RFC 8907 on TCP/49 gives neither confidentiality
+  nor integrity. Protect that traffic with network controls or IPsec
 - **Rustls:** Memory-safe TLS implementation
 
 ---
@@ -510,7 +554,7 @@ section of the operations guide.
 | Aspect | Implementation |
 |--------|----------------|
 | **Control** | The system implements required cryptographic protections |
-| **Implementation** | TLS 1.3, Argon2id, MD5 obfuscation (legacy) |
+| **Implementation** | TLS 1.3, Argon2id. MD5 body obfuscation does not satisfy this control; it exists for RFC 8907 compatibility only |
 | **Code Location** | Multiple crates |
 
 **Algorithms:**
@@ -518,7 +562,10 @@ section of the operations guide.
 |---------|-----------|----------|
 | Transport | TLS 1.3 | `tls.rs` |
 | Password Hash | Argon2id | `auth.rs` |
-| Body Obfuscation | MD5-XOR | `crypto.rs` |
+
+**Not a protection:** The legacy listener obfuscates bodies with an MD5 pad
+(`crates/tacacs-proto/src/crypto.rs`), because RFC 8907 section 4.5 fixes it. It
+is never applied over TLS.
 
 ---
 
@@ -550,6 +597,10 @@ section of the operations guide.
 - Mutual TLS authenticates both endpoints
 - Session ID validated per RFC 8907
 - Sequence numbers prevent replay attacks
+- The TLS client (`crates/tacacs-client-tls/src/client.rs`, `packet.rs`) accepts a reply only with the type, session
+  ID and next sequence number of its request. After any failed exchange it closes the connection and cannot be used
+  again (tests `reply_that_does_not_fit_the_request_ends_the_connection`,
+  `abandoned_exchange_leaves_the_client_unusable`)
 
 ---
 
@@ -633,6 +684,27 @@ section of the operations guide.
 - Certificate identity validation
 - Command string normalization
 - Minimum secret length enforcement
+- `TAC_PLUS_UNENCRYPTED_FLAG` checked from the header, before the body is read: required over TLS, refused on the
+  legacy listener (`Transport::check_header` in `crates/tacacs-proto/src/transport.rs`; tests
+  `tls_refuses_clear_flag_before_the_body`, `legacy_refuses_set_flag_before_the_body`)
+- TLS client replies: header and length checked before the body is read, field lengths must match the body (test
+  `malformed_reply_bodies_end_the_connection`)
+- TLS client requests: a value that is too long for its length field is an error and nothing is sent (test
+  `over_long_input_is_never_sent`)
+
+---
+
+### SI-11: Error Handling
+
+| Aspect | Implementation |
+|--------|----------------|
+| **Control** | The system generates error messages without revealing information that could be exploited |
+| **Implementation** | Fixed text in the ERROR reply to a TLS packet without `TAC_PLUS_UNENCRYPTED_FLAG` |
+| **Code Location** | `crates/tacacs-server/src/server.rs` (`write_unflagged_error`) |
+
+**Evidence:**
+- Reply and audit record repeat nothing from the refused body (tests
+  `tls_flag_decides_between_service_and_error`, `tls_refusal_is_audited_without_peer_data`)
 
 ---
 
@@ -670,10 +742,11 @@ section of the operations guide.
 | IA-8 | Non-Org User Authentication | Implemented | Strong |
 | **System & Communications Protection (SC)** ||||
 | SC-4 | Shared Resource Protection | Implemented | Strong (Rust) |
+| SC-5 | Denial of Service Protection | Implemented | TACACS-over-TLS listener: fixed limits, see entry |
 | SC-7 | Boundary Protection | Implemented | Strong |
-| SC-8 | Transmission Protection | Implemented | Strong (TLS 1.3) |
+| SC-8 | Transmission Protection | Partial | TLS 1.3 transports only; not the legacy listener |
 | SC-12 | Cryptographic Key Management | Implemented | Strong |
-| SC-13 | Cryptographic Protection | Implemented | Strong |
+| SC-13 | Cryptographic Protection | Partial | TLS 1.3 and Argon2id; not the legacy obfuscation |
 | SC-17 | PKI Certificates | Implemented | Strong |
 | SC-23 | Session Authenticity | Implemented | Strong (mTLS) |
 | **System & Information Integrity (SI)** ||||
@@ -682,6 +755,7 @@ section of the operations guide.
 | SI-4 | System Monitoring | Implemented | Strong |
 | SI-7 | Software Integrity | Implemented | Strong |
 | SI-10 | Input Validation | Implemented | Strong |
+| SI-11 | Error Handling | Implemented | Refusal of unflagged TLS packets, see entry |
 
 ---
 
