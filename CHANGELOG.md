@@ -53,6 +53,9 @@ change. Releases contain no prebuilt helpers; build them with
   text of the server.
 - Updated `sqlx` to 0.9.1 and `utoipa-swagger-ui` to 10.0.2, which also updates
   the bundled Swagger UI. Building the server now needs Rust 1.94 or later.
+- The AWS-LC FIPS module changes from 3.4.0 (CMVP certificates 5298 and 5314)
+  to 4.1.0 (certificates 5595 and 5596), because the fixed `rustls` versions
+  need `aws-lc-rs` 1.18 or later. Check this against your compliance records.
 - Audit forwarders use `time` instead of the unmaintained `chrono`. JSON event
   timestamps stay RFC 3339 in UTC but omit trailing zeros in the fraction.
 
