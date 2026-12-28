@@ -18,6 +18,7 @@ use crate::jit_lease::{
     CanonicalEid, LeaseTtl, NadIdentity, PasswordVerifier, ValidationError, VerifierKey,
 };
 use serde::{Deserialize, Serialize};
+use sqlx::AssertSqlSafe;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::fmt;
@@ -410,7 +411,8 @@ async fn insert_record(
 
 async fn fetch_by_id(pool: &PgPool, lease_id: Uuid) -> Result<Option<StoredLease>, StoreError> {
     let query = format!("SELECT {RECORD_COLUMNS} FROM jitpw.jit_leases WHERE lease_id = $1");
-    let row = sqlx::query(&query)
+    // Only the constant column list is interpolated; values are bound.
+    let row = sqlx::query(AssertSqlSafe(query))
         .bind(lease_id)
         .fetch_optional(pool)
         .await
@@ -426,7 +428,8 @@ async fn fetch_by_lookup(
         "SELECT {RECORD_COLUMNS} FROM jitpw.jit_leases \
          WHERE lookup_token = $1 AND status = 'active'"
     );
-    let row = sqlx::query(&query)
+    // Only the constant column list is interpolated; values are bound.
+    let row = sqlx::query(AssertSqlSafe(query))
         .bind(lookup_token)
         .fetch_optional(pool)
         .await
@@ -440,7 +443,8 @@ async fn fetch_by_idempotency(
 ) -> Result<Option<StoredLease>, StoreError> {
     let query =
         format!("SELECT {RECORD_COLUMNS} FROM jitpw.jit_leases WHERE idempotency_token = $1");
-    let row = sqlx::query(&query)
+    // Only the constant column list is interpolated; values are bound.
+    let row = sqlx::query(AssertSqlSafe(query))
         .bind(idempotency_token)
         .fetch_optional(&mut **transaction)
         .await

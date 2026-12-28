@@ -91,8 +91,9 @@ ldap3 = { version = "0.12", default-features = false, features = [
 ] }
 
 # Database
-sqlx = { version = "0.8", features = [
-  "runtime-tokio-rustls",
+sqlx = { version = "0.9.1", features = [
+  "runtime-tokio",
+  "tls-rustls-aws-lc-rs",
   "postgres",
   "uuid",
   "json",
