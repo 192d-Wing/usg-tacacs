@@ -81,6 +81,7 @@ use crate::config::{
 use crate::http::{ServerState, serve_http};
 use crate::icam::{IcamConfig, icam_build_client};
 use crate::metrics::metrics;
+use crate::nad_reconciler::NadSecret;
 use crate::server::{
     AuthContext, CertificateReloadRequest, ConnLimiter, ConnectionConfig, PolicyReloadRequest,
     TlsIdentityConfig, init_audit_hmac, normalize_ip, serve_legacy, serve_tls, tls_acceptor,
@@ -101,13 +102,13 @@ use tracing_subscriber::fmt::time::UtcTime;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use usg_tacacs_config::{
-    NadAuthentication, RuleEffect as DeclarativeRuleEffect, ServerConfiguration,
+    NadAuthentication, RuleEffect as DeclarativeRuleEffect, ServerConfiguration, ServerRole,
 };
 use usg_tacacs_policy::PolicyEngine;
 use usg_tacacs_proto::MIN_SECRET_LEN;
 use usg_tacacs_secrets::SecretsProvider;
 
-type LegacyNadSecrets = Arc<std::collections::HashMap<std::net::IpAddr, Arc<Vec<u8>>>>;
+type LegacyNadSecrets = Arc<std::collections::HashMap<std::net::IpAddr, Arc<NadSecret>>>;
 type JitLegacyNads =
     Arc<std::collections::HashMap<std::net::IpAddr, crate::jit_lease::NadIdentity>>;
 
@@ -118,7 +119,7 @@ type JitLegacyNads =
 /// Shared application state passed between initialization phases.
 struct AppState {
     shared_policy: Arc<RwLock<PolicyEngine>>,
-    shared_secret: Option<Arc<Vec<u8>>>,
+    shared_secret: Option<Arc<NadSecret>>,
     credentials: Arc<StaticCreds>,
     ldap_config: Option<Arc<LdapConfig>>,
     icam_config: Option<Arc<IcamConfig>>,
@@ -552,6 +553,15 @@ fn resolve_tls_certificates<'a>(
 }
 
 /// Build TLS authentication and connection contexts.
+///
+/// The allowlists hold configured names only. Names from the NAD registry must not
+/// be copied into them: such a copy would outlive the NAD.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | A registry NAD is known by the current snapshot only |
 fn build_tls_contexts(
     args: &Args,
     state: &AppState,
@@ -572,17 +582,12 @@ fn build_tls_contexts(
         ip_limiter: state.ip_limiter.clone(),
         jit_lease_store: state.jit_lease_store.clone(),
         jit_managed_nads: state.jit_managed_nads.clone(),
-        runtime_nads: state.runtime_nads.clone(),
         jit_nad_identity: None,
     };
     let conn_cfg = build_connection_config(args, state.conn_limiter.clone());
-    let mut allowed_san = args.tls_allowed_client_san.clone();
-    if let Some(registry) = &state.runtime_nads {
-        allowed_san.extend(registry.snapshot().tls_identities.keys().cloned());
-    }
     let tls_identity = TlsIdentityConfig {
         allowed_cn: args.tls_allowed_client_cn.clone(),
-        allowed_san,
+        allowed_san: args.tls_allowed_client_san.clone(),
         runtime_nads: state.runtime_nads.clone(),
     };
     let tls_registry = state.session_registry.clone();
@@ -628,6 +633,12 @@ fn setup_est_cert_reload(
 }
 
 /// Setup legacy TACACS+ listener if configured.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | Does not start if no source could ever have a secret |
 fn setup_legacy_listener(
     args: &Args,
     state: &AppState,
@@ -642,10 +653,13 @@ fn setup_legacy_listener(
     let default_ok = state
         .shared_secret
         .as_deref()
-        .map(|s| s.len() >= MIN_SECRET_LEN)
+        .map(|s| s.as_slice().len() >= MIN_SECRET_LEN)
         .unwrap_or(false);
     let any_nad = !nad_secrets.is_empty();
-    if !default_ok && !any_nad {
+    if !any_nad && state.runtime_nads.is_some() {
+        // The registry can activate a NAD later. Until then it refuses every source.
+        warn!("no legacy NAD is active; the legacy listener refuses every source for now");
+    } else if !default_ok && !any_nad {
         bail!(
             "legacy TACACS+ requires a shared secret of at least {} bytes or per-NAD secrets",
             MIN_SECRET_LEN
@@ -663,7 +677,6 @@ fn setup_legacy_listener(
         ip_limiter: state.ip_limiter.clone(),
         jit_lease_store: state.jit_lease_store.clone(),
         jit_managed_nads: state.jit_managed_nads.clone(),
-        runtime_nads: state.runtime_nads.clone(),
         jit_nad_identity: None,
     };
     let conn_cfg = build_connection_config(args, state.conn_limiter.clone());
@@ -753,6 +766,8 @@ fn setup_management_api(
     let jit_lease_store = state.jit_lease_store.clone();
     let nad_store = state.nad_store.clone();
     let runtime_nads = state.runtime_nads.clone();
+    // Own counts: TACACS+ connections must not use up the management limit.
+    let conn_limiter = ConnLimiter::new(args.max_connections_per_ip);
 
     handles.push(tokio::spawn(async move {
         if let Err(err) = crate::api::serve_api(
@@ -768,6 +783,7 @@ fn setup_management_api(
             jit_lease_store,
             nad_store,
             runtime_nads,
+            conn_limiter,
         )
         .await
         {
@@ -1194,7 +1210,9 @@ async fn build_app_state(
     let (username_limiter, ip_limiter) = setup_request_limiters(args);
     let (est_provider, est_config) = setup_est_provider(args).await?;
     let nad_store = setup_nad_store(&jit_lease_store, &audit_hmac_key).await?;
-    let runtime_nads = setup_runtime_nads(nad_store.clone(), declarative_config.as_deref()).await?;
+    let yaml = declarative_config.as_deref();
+    let runtime_nads =
+        setup_runtime_nads(&nad_store, yaml, &legacy_nad_secrets, &jit_legacy_nads).await?;
 
     let policy_engine = build_initial_policy(args, &policy_path, declarative_config.as_deref())?;
     Ok(AppState {
@@ -1202,7 +1220,7 @@ async fn build_app_state(
         shared_secret: args
             .secret
             .as_ref()
-            .map(|s| Arc::new(s.clone().into_bytes())),
+            .map(|s| Arc::new(s.clone().into_bytes().into())),
         credentials: Arc::new(credentials_map(args).map_err(anyhow::Error::msg)?),
         ldap_config,
         icam_config,
@@ -1225,9 +1243,18 @@ async fn build_app_state(
     })
 }
 
+/// Build the NAD registry from the database and from the YAML or command-line NADs.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | One registry decides on NADs from every source |
 async fn setup_runtime_nads(
-    store: Option<Arc<crate::nad_store::NadStore>>,
+    store: &Option<Arc<crate::nad_store::NadStore>>,
     declarative: Option<&ServerConfiguration>,
+    legacy_secrets: &LegacyNadSecrets,
+    legacy_identities: &JitLegacyNads,
 ) -> Result<Option<Arc<crate::nad_reconciler::RuntimeNadRegistry>>> {
     let Some(store) = store else {
         return Ok(None);
@@ -1236,8 +1263,9 @@ async fn setup_runtime_nads(
         .map(|config| config.spec.nads.clone())
         .unwrap_or_default();
     let registry = crate::nad_reconciler::RuntimeNadRegistry::initialize(
-        store,
+        store.clone(),
         yaml_nads,
+        cli_nads(declarative.is_some(), legacy_secrets, legacy_identities),
         PathBuf::from("/run/secrets/nads"),
     )
     .await
@@ -1253,6 +1281,34 @@ async fn setup_runtime_nads(
         active, "initial NAD reconciliation complete"
     );
     Ok(Some(Arc::new(registry)))
+}
+
+/// Legacy NADs that only the command line or the environment configures.
+///
+/// With YAML there are none: the secrets were then read from the YAML NADs, which
+/// the reconciler reads itself.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | Keeps the secret and the JIT identity of an address together |
+fn cli_nads(
+    declarative: bool,
+    secrets: &LegacyNadSecrets,
+    identities: &JitLegacyNads,
+) -> Vec<crate::nad_reconciler::CliNad> {
+    if declarative {
+        return Vec::new();
+    }
+    secrets
+        .iter()
+        .map(|(address, secret)| crate::nad_reconciler::CliNad {
+            source_address: *address,
+            secret: secret.clone(),
+            identity: identities.get(address).cloned(),
+        })
+        .collect()
 }
 
 fn setup_nad_reconciliation_watcher(state: &AppState, handles: &mut Vec<JoinHandle<()>>) {
@@ -1353,7 +1409,10 @@ fn build_jit_legacy_config(
     let legacy_nad_secrets: LegacyNadSecrets = Arc::new(
         legacy_nad_secret_entries
             .iter()
-            .map(|(ip, secret)| (normalize_ip(*ip), Arc::new(secret.clone().into_bytes())))
+            .map(|(ip, secret)| {
+                let secret = NadSecret::from(secret.clone().into_bytes());
+                (normalize_ip(*ip), Arc::new(secret))
+            })
             .collect(),
     );
     let jit_legacy_nads = resolve_jit_legacy_nads(
@@ -1402,7 +1461,7 @@ fn resolve_jit_managed_nads(
 fn resolve_jit_legacy_nads(
     enabled: bool,
     managed_nads: &std::collections::HashSet<String>,
-    legacy_nad_secrets: &std::collections::HashMap<std::net::IpAddr, Arc<Vec<u8>>>,
+    legacy_nad_secrets: &std::collections::HashMap<std::net::IpAddr, Arc<NadSecret>>,
     declarative: Option<&ServerConfiguration>,
 ) -> Result<JitLegacyNads> {
     let raw = declarative.map(|config| {
@@ -1415,6 +1474,13 @@ fn resolve_jit_legacy_nads(
             .collect::<Vec<_>>()
             .join(",")
     });
+    if declarative.is_some() && !enabled {
+        bail!("a YAML configuration requires the JIT lease store; set spec.jit");
+    }
+    // YAML without a legacy NAD is a valid inventory; an empty variable is a mistake.
+    if raw.as_deref() == Some("") {
+        return Ok(Arc::default());
+    }
     let raw = raw.or_else(|| std::env::var("JIT_LEGACY_NADS").ok());
     let Some(raw) = raw else {
         return Ok(Arc::new(std::collections::HashMap::new()));
@@ -1428,7 +1494,7 @@ fn resolve_jit_legacy_nads(
 fn parse_jit_legacy_nads(
     raw: &str,
     managed_nads: &std::collections::HashSet<String>,
-    legacy_nad_secrets: &std::collections::HashMap<std::net::IpAddr, Arc<Vec<u8>>>,
+    legacy_nad_secrets: &std::collections::HashMap<std::net::IpAddr, Arc<NadSecret>>,
 ) -> Result<std::collections::HashMap<std::net::IpAddr, crate::jit_lease::NadIdentity>> {
     let mut mappings = std::collections::HashMap::new();
     for entry in raw
@@ -1477,8 +1543,9 @@ fn parse_jit_legacy_nads(
 /// Configure the authoritative JIT store from file-backed secrets.
 ///
 /// The feature is disabled unless `JIT_LEASE_STORE_URL` is set. Production
-/// activation is deliberately strict: the API, mTLS material, PostgreSQL password,
-/// and verifier key must all be present or startup fails.
+/// activation is deliberately strict: the PostgreSQL password, the verifier key and,
+/// where [`validate_jit_prerequisites`] requires it, the API with its mTLS material
+/// must all be present or startup fails.
 async fn setup_jit_lease_store(
     args: &Args,
     declarative: Option<&ServerConfiguration>,
@@ -1487,13 +1554,7 @@ async fn setup_jit_lease_store(
     else {
         return Ok(None);
     };
-    if !args.api_enabled
-        || args.api_tls_cert.is_none()
-        || args.api_tls_key.is_none()
-        || args.api_client_ca.is_none()
-    {
-        bail!("JIT lease store requires the mTLS Management API to be fully configured");
-    }
+    validate_jit_prerequisites(args, declarative.map(|config| config.spec.role))?;
     aws_lc_rs::try_fips_mode()
         .map_err(|error| anyhow::anyhow!("AWS-LC FIPS self-test failed: {error}"))?;
     let password = zeroize::Zeroizing::new(
@@ -1518,6 +1579,37 @@ async fn setup_jit_lease_store(
     .map_err(|error| anyhow::anyhow!("initializing JIT lease store: {error}"))?;
     info!("authoritative JIT lease store enabled");
     Ok(Some(Arc::new(store)))
+}
+
+/// Check the options that the JIT lease store depends on or excludes.
+///
+/// The process that issues the leases needs the management API. In a YAML deployment
+/// the legacy and TLS roles only read leases, and their configuration cannot contain
+/// the API. `role` is `None` without YAML.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | CM-6 | Configuration Settings | Refuses to start with incomplete or conflicting options |
+/// | IA-3 | Device Identification | Refuses one secret for all source addresses |
+fn validate_jit_prerequisites(args: &Args, role: Option<ServerRole>) -> Result<()> {
+    let data_plane = matches!(role, Some(ServerRole::Legacy | ServerRole::Tls));
+    let api_complete = args.api_enabled
+        && args.api_tls_cert.is_some()
+        && args.api_tls_key.is_some()
+        && args.api_client_ca.is_some();
+    if !data_plane && !api_complete {
+        bail!("JIT lease store requires the mTLS Management API to be fully configured");
+    }
+    // One secret for every source address cannot tell a managed NAD from another.
+    if args.secret.is_some() {
+        bail!(
+            "the JIT lease store cannot be used with a shared secret (--secret or \
+             TACACS_SECRET); give each legacy NAD its own secret"
+        );
+    }
+    Ok(())
 }
 
 type JitStorePaths = (String, PathBuf, PathBuf, PathBuf);
@@ -1645,6 +1737,9 @@ mod tls;
 mod username_limiter;
 
 #[cfg(test)]
+mod startup_tests;
+
+#[cfg(test)]
 mod transport_flag_tests;
 
 #[cfg(test)]
@@ -1675,10 +1770,53 @@ mod tests {
     }
 
     #[test]
+    fn jit_store_excludes_a_shared_secret() {
+        let mut args = config::Args::try_parse_from([
+            "usg-tacacs",
+            "--api-enabled",
+            "--api-tls-cert=/c",
+            "--api-tls-key=/k",
+            "--api-client-ca=/ca",
+        ])
+        .unwrap();
+        args.secret = None;
+        validate_jit_prerequisites(&args, None).unwrap();
+        args.secret = Some("one-secret-for-all-nads".to_owned());
+        let error = validate_jit_prerequisites(&args, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("shared secret"), "{error}");
+        assert!(!error.contains("one-secret"), "{error}");
+    }
+
+    #[test]
+    fn cli_nads_carry_their_identity_and_yaml_excludes_them() {
+        let managed: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        let other: std::net::IpAddr = "192.0.2.11".parse().unwrap();
+        let secret = Arc::new(NadSecret::from(vec![7_u8; 32]));
+        let secrets = Arc::new(std::collections::HashMap::from([
+            (managed, secret.clone()),
+            (other, secret),
+        ]));
+        let identity = crate::jit_lease::NadIdentity::parse("router-a.example.mil").unwrap();
+        let identities = Arc::new(std::collections::HashMap::from([(
+            managed,
+            identity.clone(),
+        )]));
+        let nads = cli_nads(false, &secrets, &identities);
+        assert_eq!(nads.len(), 2);
+        for nad in nads {
+            let expected = (nad.source_address == managed).then(|| identity.clone());
+            assert_eq!(nad.identity, expected);
+        }
+        assert!(cli_nads(true, &secrets, &identities).is_empty());
+    }
+
+    #[test]
     fn legacy_jit_mapping_requires_managed_identity_and_per_nad_secret() {
         let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
         let managed = std::collections::HashSet::from(["router-a.example.mil".to_owned()]);
-        let secrets = std::collections::HashMap::from([(ip, Arc::new(vec![7_u8; 32]))]);
+        let secrets = std::collections::HashMap::from([(ip, Arc::new(vec![7_u8; 32].into()))]);
 
         let mappings =
             parse_jit_legacy_nads("192.0.2.10=router-a.example.mil", &managed, &secrets).unwrap();
@@ -1695,7 +1833,7 @@ mod tests {
     fn legacy_jit_mapping_rejects_duplicate_normalized_ip() {
         let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
         let managed = std::collections::HashSet::from(["router-a.example.mil".to_owned()]);
-        let secrets = std::collections::HashMap::from([(ip, Arc::new(vec![7_u8; 32]))]);
+        let secrets = std::collections::HashMap::from([(ip, Arc::new(vec![7_u8; 32].into()))]);
         let raw = "192.0.2.10=router-a.example.mil,::ffff:192.0.2.10=router-a.example.mil";
 
         assert!(parse_jit_legacy_nads(raw, &managed, &secrets).is_err());
@@ -1711,8 +1849,8 @@ mod tests {
         ]);
         let shared = vec![7_u8; 32];
         let secrets = std::collections::HashMap::from([
-            (first_ip, Arc::new(shared.clone())),
-            (second_ip, Arc::new(shared)),
+            (first_ip, Arc::new(shared.clone().into())),
+            (second_ip, Arc::new(shared.into())),
         ]);
         let raw = "192.0.2.10=router-a.example.mil,192.0.2.11=router-b.example.mil";
 

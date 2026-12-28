@@ -52,6 +52,26 @@ when configuration is validated.
 Use TCP passthrough if a load balancer is required. Restrict the Service with
 NetworkPolicy in addition to mTLS and RBAC.
 
+## Connection limits
+
+The limits in this table are fixed, except the last one:
+
+| Limit | Value |
+| --- | --- |
+| TLS handshake | 10 seconds |
+| One complete request head; also an idle keep-alive connection | 30 seconds |
+| Request body and processing | 30 seconds, then status `504` |
+| Life of a connection, after which it takes no further request | 120 seconds |
+| Time for the last request to finish after that | 60 seconds |
+| Concurrent connections from one source address | `--max-connections-per-ip`, 50 by default |
+
+The management listener counts its connections separately from the TACACS+
+listeners, and each replica counts for itself. It closes a connection above the
+limit before the TLS handshake and logs `per-peer limit exceeded`. The typed YAML
+and the Helm chart have no field for this limit, so a chart deployment uses 50.
+Behind a load balancer, read
+[Source addresses and limits](reverse-proxy-mtls.md#source-addresses-and-limits).
+
 ## Documentation endpoints
 
 Swagger groups operations with OpenAPI tags for status, sessions,
@@ -92,7 +112,10 @@ opaque `secretRef`, never the secret value.
 
 YAML-owned inventory items are immutable through the API. Accepted API state
 becomes active only after reconciliation resolves secrets and detects no
-ownership, name, source-address, or certificate-identity conflict.
+ownership, name, source-address, or certificate-identity conflict. A record in
+conflict can also stop the service of some devices that the API does not own; see
+[Conflicts](../operator/nad-lifecycle.md#conflicts) before you grant
+`tacacs:CreateNad` or `tacacs:UpdateNad`.
 
 Collection endpoints are bounded. Follow `nextOffset`; never assume the first
 page is complete.
@@ -119,6 +142,7 @@ replica changes and Pod restarts.
 
 - Validate the API server certificate and use an authorized client certificate.
 - Generate a UUIDv7 correlation ID when the client standard permits it.
+- Expect the server to close idle and long-lived connections, and reconnect.
 - Reuse an idempotency key for retries of the same logical create.
 - Honor ETags and surface concurrency conflicts.
 - Do not log request bodies containing credentials.

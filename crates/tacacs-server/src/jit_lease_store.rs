@@ -621,6 +621,8 @@ pub(crate) mod tests {
     use crate::ascii::AsciiConfig;
     use crate::config::StaticCreds;
     use crate::ip_limiter::IpRateLimiter;
+    use crate::nad_reconciler::{CliNad, NadSecret, RuntimeNadRegistry};
+    use crate::nad_store::NadStore;
     use crate::server::{
         AuthContext, ConnLimiter, ConnectionConfig, TlsIdentityConfig, serve_legacy, serve_tls,
         tls_acceptor,
@@ -633,14 +635,15 @@ pub(crate) mod tests {
     };
     use std::collections::{HashMap, HashSet};
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::LazyLock;
     use tempfile::TempDir;
     use tokio::net::{TcpSocket, TcpStream};
     use tokio::sync::RwLock;
     use usg_tacacs_client_tls::{AuthenResult, TacacsClient, TlsClientConfig};
     use usg_tacacs_policy::{PolicyDocument, PolicyEngine};
     use usg_tacacs_proto::{
-        AUTHEN_ACTION_LOGIN, AUTHEN_STATUS_PASS, AUTHEN_TYPE_PAP, AuthenStart, Transport,
-        read_authen_reply, write_authen_start,
+        AUTHEN_ACTION_LOGIN, AUTHEN_STATUS_FAIL, AUTHEN_STATUS_PASS, AUTHEN_TYPE_PAP, AuthenStart,
+        Transport, read_authen_reply, write_authen_start,
     };
 
     pub(crate) fn test_store(pool: PgPool) -> JitLeaseStore {
@@ -662,6 +665,21 @@ pub(crate) mod tests {
             password: Zeroizing::new(vec![password_byte; 32]),
         }
     }
+
+    pub(crate) fn input_with_password(idempotency_key: &str, password: &str) -> CreateLeaseInput {
+        CreateLeaseInput {
+            password: Zeroizing::new(password.as_bytes().to_vec()),
+            ..test_input(idempotency_key, 0)
+        }
+    }
+
+    pub(crate) fn new_password() -> String {
+        uuid::Uuid::new_v4().simple().to_string()
+    }
+
+    /// The password of the static account in `test_auth_context`. A lease with the same
+    /// one shows a login that fell back to the static account.
+    pub(crate) static STATIC_PASSWORD: LazyLock<String> = LazyLock::new(new_password);
 
     pub(crate) fn test_policy() -> PolicyEngine {
         PolicyEngine::from_document(PolicyDocument {
@@ -725,13 +743,12 @@ pub(crate) mod tests {
 
     pub(crate) fn test_auth_context(store: JitLeaseStore) -> AuthContext {
         let mut static_creds = StaticCreds::default();
-        static_creds.plain.insert(
-            "alex.q.example1.mil".to_owned(),
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-        );
+        static_creds
+            .plain
+            .insert("alex.q.example1.mil".to_owned(), STATIC_PASSWORD.clone());
         AuthContext {
             policy: Arc::new(RwLock::new(test_policy())),
-            secret: Some(Arc::new(b"unused-tls-secret".to_vec())),
+            secret: Some(Arc::new(b"unused-tls-secret".to_vec().into())),
             credentials: Arc::new(static_creds),
             ldap: None,
             icam: None,
@@ -743,7 +760,6 @@ pub(crate) mod tests {
                 "router-a.example.mil".to_owned(),
                 "router-b.example.mil".to_owned(),
             ])),
-            runtime_nads: None,
             jit_nad_identity: None,
         }
     }
@@ -765,7 +781,7 @@ pub(crate) mod tests {
         }
     }
 
-    async fn legacy_pap(
+    pub(crate) async fn legacy_pap(
         address: SocketAddr,
         source: Ipv4Addr,
         secret: &[u8],
@@ -960,14 +976,14 @@ pub(crate) mod tests {
     async fn jit_e2e_legacy_source_secret_expiry_and_forbidden_fallback(pool: PgPool) {
         let store = test_store(pool);
         let created = store
-            .create(test_input("legacy-e2e-key-01", 0x41))
+            .create(input_with_password("legacy-e2e-key-01", &STATIC_PASSWORD))
             .await
             .unwrap();
         let lease = match created {
             CreateLeaseOutcome::Created(value) => value,
             CreateLeaseOutcome::Replay(_) => panic!("first request must create a lease"),
         };
-        let secret = Arc::new(b"router-a-unique-shared-secret".to_vec());
+        let secret = Arc::new(NadSecret::from(b"router-a-unique-shared-secret".to_vec()));
         let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let address = reservation.local_addr().unwrap();
         drop(reservation);
@@ -989,7 +1005,13 @@ pub(crate) mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         assert_eq!(
-            legacy_pap(address, Ipv4Addr::LOCALHOST, secret.as_slice(), &[0x41; 32]).await,
+            legacy_pap(
+                address,
+                Ipv4Addr::LOCALHOST,
+                secret.as_slice(),
+                STATIC_PASSWORD.as_bytes()
+            )
+            .await,
             Some(AUTHEN_STATUS_PASS)
         );
         assert_eq!(
@@ -997,7 +1019,7 @@ pub(crate) mod tests {
                 address,
                 Ipv4Addr::LOCALHOST,
                 b"incorrect-unique-shared-secret",
-                &[0x41; 32]
+                STATIC_PASSWORD.as_bytes()
             )
             .await,
             None
@@ -1007,20 +1029,26 @@ pub(crate) mod tests {
                 address,
                 Ipv4Addr::new(127, 0, 0, 2),
                 secret.as_slice(),
-                &[0x41; 32]
+                STATIC_PASSWORD.as_bytes()
             )
             .await,
             None
         );
         store.revoke(lease.lease_id).await.unwrap();
         assert_ne!(
-            legacy_pap(address, Ipv4Addr::LOCALHOST, secret.as_slice(), &[0x41; 32]).await,
+            legacy_pap(
+                address,
+                Ipv4Addr::LOCALHOST,
+                secret.as_slice(),
+                STATIC_PASSWORD.as_bytes()
+            )
+            .await,
             Some(AUTHEN_STATUS_PASS)
         );
         server.abort();
 
         let expired = store
-            .create(test_input("legacy-e2e-key-02", 0x41))
+            .create(input_with_password("legacy-e2e-key-02", &STATIC_PASSWORD))
             .await
             .unwrap();
         let expired_id = match expired {
@@ -1056,10 +1084,117 @@ pub(crate) mod tests {
         ));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_ne!(
-            legacy_pap(address, Ipv4Addr::LOCALHOST, secret.as_slice(), &[0x41; 32]).await,
+            legacy_pap(
+                address,
+                Ipv4Addr::LOCALHOST,
+                secret.as_slice(),
+                STATIC_PASSWORD.as_bytes()
+            )
+            .await,
             Some(AUTHEN_STATUS_PASS),
             "expired JIT lease must not use matching static credentials"
         );
+        server.abort();
+    }
+
+    /// A legacy listener on loopback with a reconciled registry and a shared secret.
+    async fn serve_with_registry(
+        store: JitLeaseStore,
+        yaml: Vec<usg_tacacs_config::Nad>,
+        cli: Vec<CliNad>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        let nads = NadStore::new(store.pool.clone(), Arc::new(vec![0x42; 32])).unwrap();
+        let registry = RuntimeNadRegistry::initialize(
+            Arc::new(nads),
+            yaml,
+            cli,
+            std::path::PathBuf::from("/nonexistent"),
+        )
+        .await
+        .unwrap();
+        let mut context = test_auth_context(store);
+        context.secret = Some(Arc::new(SHARED_SECRET.to_vec().into()));
+        let reservation = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+        let server = tokio::spawn(serve_legacy(
+            address,
+            context,
+            test_connection_config(),
+            Arc::default(),
+            Arc::default(),
+            Some(Arc::new(registry)),
+            Arc::new(SessionRegistry::new()),
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        (address, server)
+    }
+
+    const SHARED_SECRET: &[u8] = b"one-secret-for-all-nads";
+
+    /// The secret file of the only managed NAD is missing, so the active map is empty.
+    #[sqlx::test]
+    async fn jit_e2e_shared_secret_never_replaces_a_missing_nad_secret(pool: PgPool) {
+        let nad = usg_tacacs_config::Nad {
+            name: "router-a.example.mil".to_owned(),
+            source_address: Ipv4Addr::LOCALHOST.into(),
+            description: None,
+            authentication: usg_tacacs_config::NadAuthentication::Legacy {
+                secret_file: "/nonexistent/router-a".into(),
+            },
+        };
+        let (address, server) = serve_with_registry(test_store(pool), vec![nad], vec![]).await;
+        let login = legacy_pap(
+            address,
+            Ipv4Addr::LOCALHOST,
+            SHARED_SECRET,
+            STATIC_PASSWORD.as_bytes(),
+        );
+        assert_eq!(login.await, None);
+        server.abort();
+    }
+
+    /// Another NAD is active, so the map has an entry, but none for this source.
+    #[sqlx::test]
+    async fn jit_e2e_unknown_source_is_refused_while_another_nad_is_active(pool: PgPool) {
+        let other = CliNad {
+            source_address: Ipv4Addr::new(192, 0, 2, 10).into(),
+            secret: Arc::new(b"router-b-unique-shared-secret".to_vec().into()),
+            identity: Some(NadIdentity::parse("router-b.example.mil").unwrap()),
+        };
+        let (address, server) = serve_with_registry(test_store(pool), vec![], vec![other]).await;
+        for secret in [SHARED_SECRET, b"router-b-unique-shared-secret"] {
+            let login = legacy_pap(
+                address,
+                Ipv4Addr::LOCALHOST,
+                secret,
+                STATIC_PASSWORD.as_bytes(),
+            );
+            assert_eq!(login.await, None);
+        }
+        server.abort();
+    }
+
+    #[sqlx::test]
+    async fn jit_e2e_cli_nad_uses_leases_only(pool: PgPool) {
+        let store = test_store(pool);
+        let password = new_password();
+        let input = input_with_password("cli-nad-e2e-key-01", &password);
+        store.create(input).await.unwrap();
+        let secret = b"router-a-unique-shared-secret";
+        let nad = CliNad {
+            source_address: Ipv4Addr::LOCALHOST.into(),
+            secret: Arc::new(secret.to_vec().into()),
+            identity: Some(NadIdentity::parse("router-a.example.mil").unwrap()),
+        };
+        let (address, server) = serve_with_registry(store, vec![], vec![nad]).await;
+        let source = Ipv4Addr::LOCALHOST;
+        let lease = legacy_pap(address, source, secret, password.as_bytes()).await;
+        assert_eq!(lease, Some(AUTHEN_STATUS_PASS));
+        let fallback = legacy_pap(address, source, secret, STATIC_PASSWORD.as_bytes()).await;
+        assert_eq!(fallback, Some(AUTHEN_STATUS_FAIL));
+        let shared = legacy_pap(address, source, SHARED_SECRET, STATIC_PASSWORD.as_bytes()).await;
+        assert_ne!(shared, Some(AUTHEN_STATUS_PASS));
         server.abort();
     }
 

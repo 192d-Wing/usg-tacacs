@@ -17,6 +17,13 @@ same way. Legacy TCP/49 and the management API are not affected by the flag
 change. Releases contain no prebuilt helpers; build them with
 `cargo build --locked --release -p usg-tacacs-openssh`.
 
+**Upgrade note for the JIT lease store:** before the upgrade, find out whether
+`--secret` or `TACACS_SECRET` is set together with the JIT lease store. If so,
+give each legacy NAD its own secret, on the device and on the server, and remove
+the shared one in the same maintenance window. After the upgrade, check
+`GET /api/mgmt/v1/nads/reconciliation` for conflicts. The steps are in
+`docs/docs/admin/jit-leases.md`.
+
 ### Added
 
 - Added the audit event `packet_refused` with the reason
@@ -56,6 +63,15 @@ change. Releases contain no prebuilt helpers; build them with
 - The AWS-LC FIPS module changes from 3.4.0 (CMVP certificates 5298 and 5314)
   to 4.1.0 (certificates 5595 and 5596), because the fixed `rustls` versions
   need `aws-lc-rs` 1.18 or later. Check this against your compliance records.
+- Management API connections now have time limits. A connection closes when no
+  complete request head arrives within 30 seconds, which also ends an idle
+  keep-alive connection. After 120 seconds it takes no further request, and a
+  request that is still running then has 60 seconds to finish. Clients with
+  connection pools must reconnect.
+- With the JIT lease store, the legacy listener now starts when no legacy NAD is
+  active. It logs a warning and refuses every source until reconciliation
+  activates a NAD; no restart is needed. Without the JIT lease store, it still
+  needs a shared secret or per-NAD secrets to start.
 - Audit forwarders use `time` instead of the unmaintained `chrono`. JSON event
   timestamps stay RFC 3339 in UTC but omit trailing zeros in the fraction.
 
@@ -80,6 +96,11 @@ change. Releases contain no prebuilt helpers; build them with
   versions of `tacacs-client-tls` sent a malformed request. The PAM helper
   exits with 1 in this case once it is connected to the server.
 - Fixed the build of `tacacs-proto` without the `legacy-md5` feature.
+- The legacy and TLS roles of a YAML deployment now start with `spec.jit`. Only
+  the management role, and a server without YAML, need the Management API for
+  the JIT lease store.
+- A YAML configuration with `spec.jit` whose NADs all use TLS now starts, in
+  every role.
 
 ### Security
 
@@ -88,6 +109,34 @@ change. Releases contain no prebuilt helpers; build them with
   could hold a connection slot.
 - The `tacacs-openssh` helpers now escape control characters and line breaks in
   log messages and command-line errors.
+- **Breaking configuration change:** the server no longer starts when a shared
+  secret (`--secret` or `TACACS_SECRET`) and the JIT lease store are both
+  configured. Give each legacy NAD its own secret and remove the shared one
+  before upgrading. This applies to every role. With the JIT lease store, a
+  legacy source without its own active secret is always refused: the server
+  closes the connection without a reply, and the device continues with its next
+  server or its local login, depending on its configuration.
+- Legacy NADs from `--legacy-nad-secret`, `--legacy-nad-secrets-file`, and
+  `JIT_LEGACY_NADS` are now part of the active NAD list when the JIT lease store
+  is used without a YAML configuration. They take precedence over API-owned NADs
+  with the same name or address. If an API-owned NAD has the address of such a
+  NAD without a JIT identity, both are refused until the API-owned NAD is
+  deleted or gets another address.
+- The TLS listener now refuses the certificate of an API-owned NAD from the
+  first reconciliation in which the NAD is deleted or in conflict, without a
+  restart. During a conflict this also holds for names in
+  `--tls-allowed-client-cn`, `--tls-allowed-client-san`, or `JIT_MANAGED_NADS`.
+  After the deletion of the NAD an allowlist entry counts again, so remove it
+  when you retire a NAD.
+- The management API listener now has the 10-second limit for the TLS handshake
+  and its own limit of `--max-connections-per-ip` connections per address (50 by
+  default). Clients behind a proxy or load balancer that hides their addresses
+  share one limit.
+- Added a fixed limit of 10 seconds for writing a TACACS+ reply. The connection
+  closes when the limit is reached. The refusal of a packet without
+  `TAC_PLUS_UNENCRYPTED_FLAG` has a shorter limit of 2 seconds.
+- `tacacs-authkeys` now refuses keys that contain control characters or line
+  breaks.
 - Updated dependencies with published advisories, among them `rustls`,
   `rustls-webpki`, `h2`, `tokio`, `serde_json`, `url`, `rustix` and `zip`, and
   did the same for the UI backend, whose lockfile matches its manifest again.

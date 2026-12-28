@@ -58,6 +58,8 @@ forwarding header is not sufficient.
   delivery as separate signals.
 - Configure single-connection idle and keepalive limits for the NAD population.
 - Bound connections per source and reject malformed or unauthenticated peers.
+- The server closes a connection whose peer does not take a TACACS+ reply within
+  10 seconds. The limit is fixed.
 - A JIT-managed NAD fails closed if the JIT store or verifier material is
   unavailable.
 
@@ -70,8 +72,14 @@ forwarding header is not sufficient.
 4. For management mTLS, verify TLS 1.3, trust chain, certificate validity, and
    the exact typed identity selector.
 5. For legacy TACACS+, verify the preserved peer address and unique per-NAD
-   secret reference without displaying its contents.
-6. For TACACS-over-TLS, verify the NAD certificate identity and trust.
+   secret reference without displaying its contents. If the source has no active
+   secret, the server closes the connection without a reply. The log line is
+   `legacy connection rejected: NAD not in allowlist` for every cause: an unknown
+   address, an unreadable secret, or a conflict. Reconciliation shows which one
+   applies to an API-owned NAD.
+6. For TACACS-over-TLS, verify the NAD certificate identity and trust. The log
+   text `client certificate belongs to a NAD that is not active` means a conflict;
+   see [Conflicts](operator/nad-lifecycle.md#conflicts).
 7. For policy denial, identify the stable rule/reason rather than weakening the
    default-deny policy.
 8. Correlate data-plane events with PostgreSQL and the signed audit stream.

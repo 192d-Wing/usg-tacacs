@@ -7,7 +7,7 @@
 
 use crate::jit_lease::NadIdentity;
 use crate::jit_lease_store::tests::{
-    test_auth_context, test_connection_config, test_input, test_issuer, test_store,
+    input_with_password, test_auth_context, test_connection_config, test_issuer, test_store,
     write_signed_cert,
 };
 use crate::jit_lease_store::{CreateLeaseOutcome, JitLeaseStore};
@@ -53,11 +53,11 @@ const LEGACY_SECRET: &[u8] = b"legacy-qa-shared-secret";
 const AUTHEN: u8 = 1;
 const AUTHOR: u8 = 2;
 const ACCT: u8 = 3;
-const FLAGGED: u8 = 0x01;
+pub(crate) const FLAGGED: u8 = 0x01;
 const SINGLE: u8 = 0x04;
 
 /// A packet with a session ID of 42 and a truthful length.
-fn packet(packet_type: u8, seq_no: u8, flags: u8, body: &[u8]) -> Vec<u8> {
+pub(crate) fn packet(packet_type: u8, seq_no: u8, flags: u8, body: &[u8]) -> Vec<u8> {
     let mut out = header(0xC0, packet_type, seq_no, flags, body.len() as u32);
     out.extend_from_slice(body);
     out
@@ -106,7 +106,7 @@ fn acct_request() -> Vec<u8> {
 }
 
 /// Each request type with its body and its status values for success and ERROR.
-fn requests() -> [(u8, Vec<u8>, u8, u8); 3] {
+pub(crate) fn requests() -> [(u8, Vec<u8>, u8, u8); 3] {
     [
         (AUTHEN, authen_start(2, &PASSWORD), 0x01, 0x07),
         (AUTHOR, author_request(), 0x01, 0x11),
@@ -132,7 +132,7 @@ fn refusal(packet_type: u8, seq_no: u8) -> Vec<u8> {
 }
 
 /// Static credentials and an allow-all policy; no managed NAD.
-fn auth_context() -> AuthContext {
+pub(crate) fn auth_context() -> AuthContext {
     let pool = PgPool::connect_lazy("postgres://127.0.0.1:1/unused").unwrap();
     let mut context = test_auth_context(test_store(pool));
     context.jit_lease_store = None;
@@ -603,6 +603,44 @@ async fn tls_violation_ends_single_connect_connection() {
     assert_eq!(event_names(&records), ["packet_refused", "conn_close"]);
 }
 
+/// After a single-connect login, an accounting request without the flag or for
+/// another user gets an ERROR of its type, and the connection ends.
+#[tokio::test]
+async fn tls_accounting_violation_gets_error_and_ends_the_connection() {
+    let lab = TlsLab::start(auth_context());
+    let both = FLAGGED | SINGLE;
+    let mut other_user = acct_request();
+    let name = other_user.len() - "tty0192.0.2.7task_id=7service=shell".len() - 1;
+    other_user[name] = b'x';
+    for (flags, body, text) in [
+        (
+            FLAGGED,
+            acct_request(),
+            "single-connection flag required after authentication",
+        ),
+        (both, other_user, "single-connection user mismatch"),
+    ] {
+        let mut stream = lab.connect().await;
+        send(
+            &mut stream,
+            &packet(AUTHEN, 1, both, &authen_start(2, &PASSWORD)),
+        )
+        .await;
+        assert_eq!(status(AUTHEN, &reply(&mut stream).await.1), 0x01);
+        // The same request with the flag and the user of the login is served.
+        send(&mut stream, &packet(ACCT, 1, both, &acct_request())).await;
+        assert_eq!(status(ACCT, &reply(&mut stream).await.1), 0x01);
+
+        send(&mut stream, &packet(ACCT, 1, flags, &body)).await;
+        let (head, answer) = reply(&mut stream).await;
+        assert_eq!(head, [0xC0, ACCT, 2, flags, 0, 0, 0, 42]);
+        let mut expected = vec![0, text.len() as u8, 0, 0, 0x02];
+        expected.extend_from_slice(text.as_bytes());
+        assert_eq!(answer, expected);
+        lab.wait_until_closed().await;
+    }
+}
+
 /// T5: no reply where the server has no valid sequence number or version, and a
 /// header alone for types without an ERROR status.
 #[tokio::test]
@@ -697,7 +735,7 @@ async fn jit_e2e_tls_managed_nad_without_flag_gets_error(pool: PgPool) {
     let (log, _guard) = LogCapture::start();
     let store: JitLeaseStore = test_store(pool);
     let created = store
-        .create(test_input("tls-flag-key-0001", 0x41))
+        .create(input_with_password("tls-flag-key-0001", &PASSWORD))
         .await
         .unwrap();
     assert!(matches!(created, CreateLeaseOutcome::Created(_)));
@@ -706,7 +744,7 @@ async fn jit_e2e_tls_managed_nad_without_flag_gets_error(pool: PgPool) {
     let user = "alex.q.example1.mil";
     let mut body = vec![1, 1, 2, 1, user.len() as u8, 0, 0, 32];
     body.extend_from_slice(user.as_bytes());
-    body.extend_from_slice(&[0x41; 32]);
+    body.extend_from_slice(PASSWORD.as_bytes());
 
     let refused = lab.answer(&packet(AUTHEN, 1, 0, &body)).await;
     assert_eq!(refused, refusal(AUTHEN, 2));
@@ -739,9 +777,9 @@ impl LegacyLab {
     fn start(source: Option<IpAddr>, shared: Option<&[u8]>) -> Self {
         let address = free_address();
         let mut auth_ctx = auth_context();
-        auth_ctx.secret = shared.map(|secret| Arc::new(secret.to_vec()));
+        auth_ctx.secret = shared.map(|secret| Arc::new(secret.to_vec().into()));
         let secrets: HashMap<_, _> = source
-            .map(|ip| (ip, Arc::new(LEGACY_SECRET.to_vec())))
+            .map(|ip| (ip, Arc::new(LEGACY_SECRET.to_vec().into())))
             .into_iter()
             .collect();
         let server = tokio::spawn(serve_legacy(

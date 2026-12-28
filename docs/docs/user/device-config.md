@@ -35,6 +35,10 @@ selected.
 10. Test success, rejection, authorization denial, accounting, and server
     unavailability before closing the recovery session.
 
+If the server has no active secret for the source address, it closes the
+connection without a reply. The device then uses its next server or its local
+login, depending on its configuration. Test this case in step 10.
+
 Example server-side declaration:
 
 ```yaml
@@ -52,7 +56,7 @@ Example server-side declaration:
    authentication usage.
 3. Install the server trust chain on the NAD.
 4. Configure RFC 9887/TLS 1.3 on TCP/300 using vendor-supported commands.
-5. Declare the exact certificate identity in typed YAML.
+5. Declare every name of the certificate exactly in typed YAML.
 6. Capture the lab handshake and verify TLS 1.3, mutual authentication, peer
    identity, and absence of downgrade.
 7. Verify that the device sets `TAC_PLUS_UNENCRYPTED_FLAG` in every packet, as

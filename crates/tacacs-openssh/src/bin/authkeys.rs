@@ -248,6 +248,11 @@ fn extract_ssh_keys(args: &[String]) -> Vec<String> {
 /// # NIST Controls
 /// - **IA-5(2)**: Input validation for PKI-based authenticators
 fn is_valid_ssh_key(key: &str) -> bool {
+    // sshd reads the output line by line, so a line break would start another entry.
+    // U+2028 and U+2029 are line breaks that `is_control` does not cover.
+    if key.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return false;
+    }
     // SSH keys start with key type
     let valid_prefixes = [
         "ssh-rsa",
@@ -352,6 +357,20 @@ mod tests {
     fn is_valid_ssh_key_sk() {
         assert!(is_valid_ssh_key("sk-ssh-ed25519 AAAA..."));
         assert!(is_valid_ssh_key("sk-ecdsa-sha2-nistp256 AAAA..."));
+    }
+
+    /// One attribute must not add a second line, and so a second key or option, to
+    /// the output that sshd reads.
+    #[test]
+    fn keys_with_control_characters_are_refused() {
+        for text in [
+            "\n", "\r", "\r\n", "\0", "\t", "\x1b[2J", "\x7f", "\u{85}", "\u{2028}",
+        ] {
+            let key = format!("ssh-ed25519 AAAA one{text}ssh-ed25519 BBBB two");
+            assert!(!is_valid_ssh_key(&key), "{key:?}");
+            let args = [format!("ssh-key={key}"), "ssh-key=ssh-rsa CCCC".to_owned()];
+            assert_eq!(extract_ssh_keys(&args), ["ssh-rsa CCCC"]);
+        }
     }
 
     #[test]
