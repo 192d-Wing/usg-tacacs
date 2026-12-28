@@ -11,9 +11,8 @@ We actively maintain and provide security updates for the following versions:
 
 | Version | Supported          | Status             |
 | ------- | ------------------ | ------------------ |
-| 0.77.x  | :white_check_mark: | Current (Security) |
-| 0.76.x  | :white_check_mark: | Previous           |
-| < 0.76  | :x:                | End of Life        |
+| 0.84.x  | :white_check_mark: | Current            |
+| < 0.84  | :x:                | Upgrade required   |
 
 **Note**: Version 0.77.0 is a **security release** addressing 13 vulnerabilities and 3 RUSTSEC advisories.
 
