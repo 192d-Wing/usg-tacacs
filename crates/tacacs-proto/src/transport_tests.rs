@@ -3,7 +3,16 @@
 //!
 //! They run in both states of the `legacy-md5` feature.
 
-use super::*;
+use super::{
+    ACCT_FLAG_START, ACCT_STATUS_ERROR, AUTHEN_STATUS_ERROR, AUTHEN_TYPE_PAP, AUTHOR_STATUS_ERROR,
+    AccountingResponse, AuthenReply, AuthenStart, AuthorizationResponse, Capability,
+    CapabilityFlags, FLAG_SINGLE_CONNECT, FLAG_UNENCRYPTED, Header, MAX_REPLY_LENGTH, Packet,
+    TYPE_ACCT, TYPE_AUTHEN, TYPE_AUTHOR, TYPE_CAPABILITY, Transport, UnencryptedFlagMissing,
+    VERSION, capability_request, encode_capability, read_accounting_response, read_authen_reply,
+    read_author_response, read_packet, write_accounting_response, write_authen_reply,
+    write_authen_start, write_author_response, write_capability,
+};
+use anyhow::Result;
 use std::io::Cursor;
 
 const SECRET: &[u8] = b"testsecret123";
