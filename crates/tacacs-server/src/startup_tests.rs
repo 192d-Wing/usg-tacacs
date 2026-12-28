@@ -6,8 +6,8 @@ use crate::config::Args;
 use crate::jit_lease::NadIdentity;
 use crate::jit_lease_store::JitLeaseStore;
 use crate::jit_lease_store::tests::{
-    STATIC_PASSWORD, legacy_pap, test_auth_context, test_input, test_issuer, test_store,
-    write_signed_cert,
+    STATIC_PASSWORD, input_with_password, legacy_pap, new_password, test_auth_context, test_issuer,
+    test_store, write_signed_cert,
 };
 use crate::nad_reconciler::{NadSecret, ReconciliationState, RuntimeNadRegistry};
 use crate::nad_store::{CreateNadInput, CreateNadOutcome, NadAuthentication, NadRecord, NadStore};
@@ -36,7 +36,7 @@ use usg_tacacs_config::{ServerConfiguration, ServerRole};
 use usg_tacacs_proto::{AUTHEN_STATUS_FAIL, AUTHEN_STATUS_PASS};
 use uuid::Uuid;
 
-/// The user of `test_input` and of the static account in `test_auth_context`.
+/// The user of `input_with_password` and of the static account in `test_auth_context`.
 const USER: &str = "alex.q.example1.mil";
 
 fn nad_store(pool: &PgPool) -> Arc<NadStore> {
@@ -179,10 +179,6 @@ impl TlsLab {
     }
 }
 
-fn static_password() -> &'static str {
-    std::str::from_utf8(STATIC_PASSWORD).unwrap()
-}
-
 fn tls(certificate: &str) -> NadAuthentication {
     NadAuthentication::Tls {
         certificate_identities: vec![certificate.to_owned()],
@@ -191,10 +187,9 @@ fn tls(certificate: &str) -> NadAuthentication {
 
 /// Create a lease for one NAD; returns its password.
 async fn create_lease(leases: &JitLeaseStore, nad: &str) -> String {
-    let password = Uuid::new_v4().simple().to_string();
-    let mut input = test_input(&Uuid::new_v4().simple().to_string(), 0);
+    let password = new_password();
+    let mut input = input_with_password(&Uuid::new_v4().simple().to_string(), &password);
     input.nad_identity = NadIdentity::parse(nad).unwrap();
-    input.password = zeroize::Zeroizing::new(password.clone().into_bytes());
     leases.create(input).await.unwrap();
     password
 }
@@ -205,7 +200,7 @@ async fn jit_e2e_tls_nad_is_refused_once_its_record_is_not_active(pool: PgPool) 
     const DELETED: &str = "router-c.example.mil";
     const CONFLICT: &str = "router-d.example.mil";
     const ACTIVE: &str = "router-e.example.mil";
-    let static_password = static_password();
+    let static_password = STATIC_PASSWORD.as_str();
 
     let nads = nad_store(&pool);
     let source = |host| Ipv4Addr::new(192, 0, 2, host);
@@ -270,7 +265,7 @@ async fn jit_e2e_allowlisted_tls_nad_is_refused_while_its_record_is_in_conflict(
     let state = app_state(test_store(pool), Some(registry.clone()));
     let lab = TlsLab::start_with(&state, &options).await;
     for name in [BY_CN, BY_SAN, MANAGED] {
-        let login = lab.login(name, static_password()).await;
+        let login = lab.login(name, &STATIC_PASSWORD).await;
         assert_eq!(login, Some(false), "{name}");
     }
 
@@ -281,9 +276,9 @@ async fn jit_e2e_allowlisted_tls_nad_is_refused_while_its_record_is_in_conflict(
     }
     registry.refresh().await.unwrap();
     for name in [BY_CN, BY_SAN, MANAGED] {
-        assert_eq!(lab.login(name, static_password()).await, None, "{name}");
+        assert_eq!(lab.login(name, &STATIC_PASSWORD).await, None, "{name}");
     }
-    let unclaimed = lab.login(UNCLAIMED, static_password()).await;
+    let unclaimed = lab.login(UNCLAIMED, &STATIC_PASSWORD).await;
     assert_eq!(unclaimed, Some(true));
 
     // Without any record, the allowlist is the decision of the operator again.
@@ -295,7 +290,7 @@ async fn jit_e2e_allowlisted_tls_nad_is_refused_while_its_record_is_in_conflict(
     }
     registry.refresh().await.unwrap();
     for name in [BY_CN, BY_SAN] {
-        let login = lab.login(name, static_password()).await;
+        let login = lab.login(name, &STATIC_PASSWORD).await;
         assert_eq!(login, Some(true), "{name}");
     }
 }
@@ -326,7 +321,7 @@ async fn jit_e2e_yaml_tls_nad_stays_managed_when_an_api_nad_claims_its_certifica
     // `apply_declarative_config` puts the YAML certificates into this list.
     let options = [format!("--tls-allowed-client-cn={CERTIFICATE}")];
     let lab = TlsLab::start_with(&app_state(leases, Some(registry)), &options).await;
-    let static_login = lab.login(CERTIFICATE, static_password()).await;
+    let static_login = lab.login(CERTIFICATE, &STATIC_PASSWORD).await;
     assert_eq!(static_login, Some(false));
     assert_eq!(lab.login(CERTIFICATE, &lease_password).await, Some(true));
 }
@@ -443,7 +438,8 @@ async fn jit_e2e_legacy_listener_starts_without_an_active_nad(pool: PgPool) {
     std::fs::write(&secret_path, SECRET).unwrap();
     let nads = nad_store(&pool);
     let leases = test_store(pool);
-    let input = test_input("legacy-start-e2e-01", 0x42);
+    let password = new_password();
+    let input = input_with_password("legacy-start-e2e-01", &password);
     leases.create(input).await.unwrap();
     let root = directory.path().to_path_buf();
     let registry = RuntimeNadRegistry::initialize(nads.clone(), vec![], vec![], root)
@@ -456,10 +452,10 @@ async fn jit_e2e_legacy_listener_starts_without_an_active_nad(pool: PgPool) {
     let state = app_state(leases, Some(registry.clone()));
     setup_legacy_listener(&legacy_args(address), &state, &mut listeners.0).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let login = |password| legacy_pap(address, Ipv4Addr::LOCALHOST, SECRET, password);
+    let login = |value| legacy_pap(address, Ipv4Addr::LOCALHOST, SECRET, value);
     assert_closed_at_once(address).await;
-    assert_eq!(login(STATIC_PASSWORD).await, None);
-    assert_eq!(login(&[0x42; 32]).await, None);
+    assert_eq!(login(STATIC_PASSWORD.as_bytes()).await, None);
+    assert_eq!(login(password.as_bytes()).await, None);
 
     let authentication = NadAuthentication::Legacy {
         secret_ref: secret_path.display().to_string(),
@@ -467,8 +463,11 @@ async fn jit_e2e_legacy_listener_starts_without_an_active_nad(pool: PgPool) {
     let name = "router-a.example.mil";
     create_nad(&nads, name, Ipv4Addr::LOCALHOST, authentication).await;
     registry.refresh().await.unwrap();
-    assert_eq!(login(&[0x42; 32]).await, Some(AUTHEN_STATUS_PASS));
-    assert_eq!(login(STATIC_PASSWORD).await, Some(AUTHEN_STATUS_FAIL));
+    assert_eq!(login(password.as_bytes()).await, Some(AUTHEN_STATUS_PASS));
+    assert_eq!(
+        login(STATIC_PASSWORD.as_bytes()).await,
+        Some(AUTHEN_STATUS_FAIL)
+    );
 }
 
 /// Without a registry nothing could ever add a secret, so the start fails.

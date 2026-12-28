@@ -7,7 +7,7 @@
 
 use crate::jit_lease::NadIdentity;
 use crate::jit_lease_store::tests::{
-    test_auth_context, test_connection_config, test_input, test_issuer, test_store,
+    input_with_password, test_auth_context, test_connection_config, test_issuer, test_store,
     write_signed_cert,
 };
 use crate::jit_lease_store::{CreateLeaseOutcome, JitLeaseStore};
@@ -735,7 +735,7 @@ async fn jit_e2e_tls_managed_nad_without_flag_gets_error(pool: PgPool) {
     let (log, _guard) = LogCapture::start();
     let store: JitLeaseStore = test_store(pool);
     let created = store
-        .create(test_input("tls-flag-key-0001", 0x41))
+        .create(input_with_password("tls-flag-key-0001", &PASSWORD))
         .await
         .unwrap();
     assert!(matches!(created, CreateLeaseOutcome::Created(_)));
@@ -744,7 +744,7 @@ async fn jit_e2e_tls_managed_nad_without_flag_gets_error(pool: PgPool) {
     let user = "alex.q.example1.mil";
     let mut body = vec![1, 1, 2, 1, user.len() as u8, 0, 0, 32];
     body.extend_from_slice(user.as_bytes());
-    body.extend_from_slice(&[0x41; 32]);
+    body.extend_from_slice(PASSWORD.as_bytes());
 
     let refused = lab.answer(&packet(AUTHEN, 1, 0, &body)).await;
     assert_eq!(refused, refusal(AUTHEN, 2));
