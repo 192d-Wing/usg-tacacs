@@ -381,9 +381,9 @@ mod tests {
         let mut secret = SecretValue::from_string("hello".to_string());
         secret.lease_id = Some("lease-1".to_string());
         let output = format!("{secret:?}");
-        assert!(!output.contains("104"), "{output}");
-        assert!(!output.contains("hello"), "{output}");
-        assert!(!output.contains("lease-1"), "{output}");
+        assert!(!output.contains("104"));
+        assert!(!output.contains("hello"));
+        assert!(!output.contains("lease-1"));
     }
 
     #[tokio::test]
