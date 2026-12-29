@@ -809,7 +809,7 @@ fn validate_acct_numeric_attrs(req: &AccountingRequest, is_stop: bool) -> Result
         Ok(None)
     };
 
-    parse_u32("task_id")?;
+    // Not task_id: RFC 8907 §8.3 forbids assumptions about its format.
     parse_u32("elapsed_time")?;
     let status_val = parse_u32("status")?;
     for key in ["bytes_in", "bytes_out", "elapsed_seconds"].iter() {
@@ -1353,14 +1353,17 @@ mod tests {
     }
 
     #[test]
-    fn validate_accounting_request_non_numeric_task_id_fails() {
-        let req = AccountingRequest::builder(123, ACCT_FLAG_START)
-            .with_service("shell")
-            .add_arg("task_id=abc".to_string());
+    fn validate_accounting_request_accepts_any_task_id_format() {
+        for task_id in ["abc", "0x2A", "4294967296", ""] {
+            let req = AccountingRequest::builder(123, ACCT_FLAG_START)
+                .with_service("shell")
+                .with_task_id(task_id);
+            assert!(validate_accounting_request(&req).is_ok(), "{task_id}");
 
-        let result = validate_accounting_request(&req);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("numeric"));
+            let bad = req.add_arg("elapsed_time=soon".to_string());
+            let error = validate_accounting_request(&bad).unwrap_err();
+            assert!(error.to_string().contains("numeric"));
+        }
     }
 
     #[test]

@@ -37,8 +37,9 @@ use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
 use usg_tacacs_client_tls::{
     AcctResult, AuthenResult, AuthorResult, TacacsClient, TlsClientConfig,
 };
+use usg_tacacs_policy::PolicyEngine;
 use usg_tacacs_proto::{
-    AUTHEN_ACTION_LOGIN, AUTHEN_TYPE_PAP, AuthenStart, Transport, read_authen_reply,
+    AUTHEN_ACTION_LOGIN, AUTHEN_TYPE_PAP, AuthenReply, AuthenStart, Transport, read_authen_reply,
     write_authen_start,
 };
 
@@ -779,8 +780,15 @@ impl Drop for LegacyLab {
 impl LegacyLab {
     /// `source` is the address that owns the per-NAD secret, if there is one.
     fn start(source: Option<IpAddr>, shared: Option<&[u8]>) -> Self {
+        Self::start_with(auth_context(), source, shared)
+    }
+
+    fn start_with(
+        mut auth_ctx: AuthContext,
+        source: Option<IpAddr>,
+        shared: Option<&[u8]>,
+    ) -> Self {
         let address = free_address();
-        let mut auth_ctx = auth_context();
         auth_ctx.secret = shared.map(|secret| Arc::new(secret.to_vec().into()));
         let secrets: HashMap<_, _> = source
             .map(|ip| (ip, Arc::new(LEGACY_SECRET.to_vec().into())))
@@ -826,9 +834,13 @@ async fn send_refused(stream: &mut TcpStream, bytes: &[u8]) {
 
 /// An obfuscated PAP login; returns the reply status.
 async fn legacy_login(stream: &mut TcpStream, flags: u8) -> u8 {
+    legacy_login_with(stream, flags, &PASSWORD).await.status
+}
+
+async fn legacy_login_with(stream: &mut TcpStream, flags: u8, password: &str) -> AuthenReply {
     let mut start = AuthenStart::builder(42, AUTHEN_ACTION_LOGIN, 0, AUTHEN_TYPE_PAP, 1)
         .with_user(USER.as_bytes().to_vec(), USER.to_owned())
-        .with_data(PASSWORD.as_bytes().to_vec());
+        .with_data(password.as_bytes().to_vec());
     start.header.flags = flags;
     write_authen_start(stream, &start, LEGACY_SECRET)
         .await
@@ -837,7 +849,45 @@ async fn legacy_login(stream: &mut TcpStream, flags: u8) -> u8 {
         secret: LEGACY_SECRET,
     };
     let read = timeout(WAIT, read_authen_reply(stream, transport));
-    read.await.unwrap().unwrap().unwrap().status
+    read.await.unwrap().unwrap().unwrap()
+}
+
+/// A policy may set its messages to the empty string. Logins must then still get
+/// a reply, whatever the result is.
+#[tokio::test]
+async fn legacy_login_works_with_empty_policy_messages() {
+    let policy = r#"{"default_allow": false, "rules": [],
+        "ascii_messages": {"success": "", "failure": "", "abort": ""}}"#;
+    let engine = PolicyEngine::from_json_str(policy, None::<&Path>).unwrap();
+    let mut context = auth_context();
+    context.policy = Arc::new(RwLock::new(engine));
+    let lab = LegacyLab::start_with(context, Some(Ipv4Addr::LOCALHOST.into()), None);
+
+    for (password, expected) in [(PASSWORD.as_str(), 0x01), ("wrong", 0x02)] {
+        let mut stream = lab.connect().await;
+        let reply = legacy_login_with(&mut stream, 0, password).await;
+        assert_eq!((reply.status, reply.server_msg.as_str()), (expected, ""));
+    }
+}
+
+/// RFC 8907 §8.3: a text task_id is served, and its reuse is noticed, on one
+/// connection to the real listener.
+#[tokio::test]
+async fn tls_accounting_tracks_a_text_task_id() {
+    let lab = TlsLab::start(auth_context());
+    let login = packet(AUTHEN, 1, FLAGGED | SINGLE, &authen_start(2, &PASSWORD));
+    let mut stream = lab.connect().await;
+    send(&mut stream, &login).await;
+    assert_eq!(status(AUTHEN, &reply(&mut stream).await.1), 0x01);
+
+    // START, reused START, STOP, START: SUCCESS is 1 and ERROR is 2.
+    for (acct_flag, expected) in [(2, 1), (2, 2), (4, 1), (2, 1)] {
+        let mut body = vec![acct_flag, 6, 1, 2, 1];
+        body.extend(user_and_args(&["task_id=e2e-42", "service=shell"]));
+        send(&mut stream, &packet(ACCT, 1, FLAGGED | SINGLE, &body)).await;
+        let (_, reply_body) = reply(&mut stream).await;
+        assert_eq!(status(ACCT, &reply_body), expected);
+    }
 }
 
 /// T7: a set flag closes the legacy connection without a reply, for every type,
