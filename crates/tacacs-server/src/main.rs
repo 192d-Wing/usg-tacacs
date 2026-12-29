@@ -371,6 +371,9 @@ fn setup_session_registry(args: &Args) -> Arc<SessionRegistry> {
 }
 
 /// NIST IA-5/SC-17: Setup EST provider for zero-touch certificate provisioning.
+///
+/// `run_server` starts the renewal loop after the TLS listener has subscribed to
+/// changes. Before that, a renewal would not reach the listener.
 async fn setup_est_provider(
     args: &Args,
 ) -> Result<(
@@ -381,45 +384,35 @@ async fn setup_est_provider(
 
     if let Some(est_config) = est_config_opt {
         info!(server_url = %est_config.server_url, common_name = %est_config.common_name, "EST zero-touch provisioning enabled");
-        let mut provider = usg_tacacs_secrets::EstProvider::new(est_config.clone())
+        let provider = usg_tacacs_secrets::EstProvider::new(est_config.clone())
             .await
             .context("failed to initialize EST provider")?;
 
-        if !est_config.cert_path.exists() || !est_config.key_path.exists() {
-            perform_est_bootstrap(&mut provider, &est_config).await?;
-        } else {
-            info!(cert_path = ?est_config.cert_path, "EST certificates found, loading existing");
-        }
-
-        provider
-            .start_renewal_loop()
-            .context("failed to start EST renewal loop")?;
-        info!("EST certificate renewal loop started");
+        perform_est_bootstrap(&provider, &est_config).await?;
         Ok((Some(Arc::new(provider)), Some(est_config)))
     } else {
         Ok((None, None))
     }
 }
 
-/// Perform EST bootstrap enrollment with timeout handling.
+/// Load the certificates from disk or enroll, with timeout handling.
 async fn perform_est_bootstrap(
-    provider: &mut usg_tacacs_secrets::EstProvider,
+    provider: &usg_tacacs_secrets::EstProvider,
     est_config: &usg_tacacs_secrets::EstConfig,
 ) -> Result<()> {
-    info!("EST certificates not found, performing bootstrap enrollment");
     let bootstrap_timeout = Duration::from_secs(est_config.bootstrap_timeout_secs);
     let enroll_result =
         tokio::time::timeout(bootstrap_timeout, provider.bootstrap_enrollment()).await;
 
     match enroll_result {
         Ok(Ok(bundle)) => {
-            info!(serial = %bundle.serial_number, expires_at = bundle.expires_at, "EST bootstrap enrollment successful");
+            info!(serial = %bundle.serial_number, expires_at = bundle.expires_at, "EST certificate ready");
             Ok(())
         }
         Ok(Err(e)) => {
-            error!(error = %e, "EST bootstrap enrollment failed");
+            error!(error = %format!("{e:#}"), "EST bootstrap enrollment failed");
             if est_config.initial_enrollment_required {
-                bail!("EST enrollment required but failed: {}", e);
+                bail!("EST enrollment required but failed: {e:#}");
             }
             warn!("EST enrollment failed, continuing in degraded mode");
             Ok(())
@@ -1651,6 +1644,10 @@ async fn run_server(args: &Args, state: &AppState, otel_enabled: bool) -> Result
     init_audit_hmac(state.audit_hmac_key.as_ref());
     let mut handles = Vec::new();
     setup_tls_listener(args, state, &mut handles).await?;
+    // Only now: the listener has subscribed to the changes that the loop sends.
+    if let Some(provider) = &state.est_provider {
+        provider.start_renewal_loop();
+    }
     setup_legacy_listener(args, state, &mut handles)?;
 
     let server_state = ServerState::new().with_registry(state.session_registry.clone());
@@ -1758,6 +1755,48 @@ mod tests {
             msg.contains("--icam-device-flow requires"),
             "error should mention --icam-device-flow, got: {msg}"
         );
+    }
+
+    /// Without the loaded certificate, the renewal loop would never renew.
+    #[tokio::test]
+    async fn est_setup_loads_the_certificate_from_disk() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["tacacs-01".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        std::fs::write(path("c.pem"), cert.pem()).unwrap();
+        std::fs::write(path("k.pem"), key.serialize_pem()).unwrap();
+        std::fs::write(path("est-ca.pem"), cert.pem()).unwrap();
+        let mut args = config::Args::try_parse_from([
+            "usg-tacacs",
+            "--est-enabled",
+            "--est-server-url=https://127.0.0.1:9",
+            "--est-common-name=tacacs-01",
+            "--est-initial-enrollment-required",
+            &format!("--est-server-ca-file={}", path("est-ca.pem")),
+            &format!("--est-cert-path={}", path("c.pem")),
+            &format!("--est-key-path={}", path("k.pem")),
+            &format!("--est-ca-cert-path={}", path("ca.pem")),
+        ])
+        .unwrap();
+        let (provider, _) = setup_est_provider(&args).await.unwrap();
+        assert!(provider.unwrap().has_certificate().await);
+
+        args.est_server_ca_file = Some(path("missing.pem").into());
+        assert!(setup_est_provider(&args).await.is_err());
+    }
+
+    #[test]
+    fn est_renewal_options_have_limits() {
+        let parse = |option: &str| config::Args::try_parse_from(["usg-tacacs", option]);
+        assert!(parse("--est-renewal-threshold-percent=99").is_ok());
+        assert!(parse("--est-renewal-threshold-percent=0").is_err());
+        assert!(parse("--est-renewal-threshold-percent=100").is_err());
+        assert!(parse("--est-renewal-check-interval-secs=0").is_err());
     }
 
     #[test]

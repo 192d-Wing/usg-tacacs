@@ -22,6 +22,7 @@ fn test_est_config_construction() {
         password_file: None,
         client_cert_path: None,
         client_key_path: None,
+        server_ca_path: None,
         ca_label: Some("RA".to_string()),
         common_name: "tacacs-01.internal".to_string(),
         organization: Some("Example Corp".to_string()),
@@ -52,11 +53,13 @@ async fn test_certificate_bundle_file_operations() -> Result<()> {
         cert_pem: b"-----BEGIN CERTIFICATE-----\nMOCKCERTIFICATE\n-----END CERTIFICATE-----\n"
             .to_vec(),
         key_pem: b"-----BEGIN PRIVATE KEY-----\nMOCKPRIVATEKEY\n-----END PRIVATE KEY-----\n"
-            .to_vec(),
+            .to_vec()
+            .into(),
         ca_chain: Some(
             b"-----BEGIN CERTIFICATE-----\nMOCKCAcert\n-----END CERTIFICATE-----\n".to_vec(),
         ),
         serial_number: "0123456789ABCDEF".to_string(),
+        not_before: 0,
         expires_at: 9999999999, // Far future
     };
 
@@ -96,63 +99,27 @@ async fn test_certificate_bundle_file_operations() -> Result<()> {
     Ok(())
 }
 
-/// Test renewal threshold logic with various certificate expiration scenarios.
+/// The threshold is the elapsed percentage of the whole certificate lifetime.
 #[test]
-fn test_renewal_threshold_scenarios() {
+fn renewal_starts_when_the_threshold_of_the_lifetime_has_elapsed() {
+    const DAY: u64 = 86_400;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
-
-    // Scenario 1: Certificate with 10 days remaining
-    let ten_days = now + (10 * 86400);
-    let bundle_10d = CertificateBundle {
+    let bundle = |age_days: u64, days_left: u64| CertificateBundle {
         cert_pem: vec![],
-        key_pem: vec![],
+        key_pem: vec![].into(),
         ca_chain: None,
-        serial_number: "10days".to_string(),
-        expires_at: ten_days,
+        serial_number: "test".to_string(),
+        not_before: now - age_days * DAY,
+        expires_at: now + days_left * DAY,
     };
 
-    // With 70% threshold, should renew when <= 7 days remain
-    // Currently 10 days, so should NOT renew
-    assert!(!bundle_10d.should_renew(70));
-
-    // With 100% threshold, should always renew (except unknown expiration)
-    assert!(bundle_10d.should_renew(100));
-
-    // Scenario 2: Certificate with 1 day remaining
-    let one_day = now + 86400;
-    let bundle_1d = CertificateBundle {
-        cert_pem: vec![],
-        key_pem: vec![],
-        ca_chain: None,
-        serial_number: "1day".to_string(),
-        expires_at: one_day,
-    };
-
-    // With 1 day (86400s) remaining:
-    // - 30% threshold: renew when <= 25920s remain. Currently 86400s, so NO
-    // - 100% threshold: renew when <= 86400s remain. Currently 86400s, so YES
-    // - 110% threshold: renew when <= 95040s remain. Currently 86400s, so YES
-    assert!(!bundle_1d.should_renew(30));
-    assert!(bundle_1d.should_renew(100));
-    assert!(bundle_1d.should_renew(110));
-
-    // Scenario 3: Already expired certificate
-    let expired = now - 1;
-    let bundle_expired = CertificateBundle {
-        cert_pem: vec![],
-        key_pem: vec![],
-        ca_chain: None,
-        serial_number: "expired".to_string(),
-        expires_at: expired,
-    };
-
-    // Should always renew expired certificates
-    assert!(bundle_expired.should_renew(1));
-    assert!(bundle_expired.should_renew(50));
-    assert!(bundle_expired.should_renew(100));
+    assert!(!bundle(69, 31).should_renew(70));
+    assert!(bundle(71, 29).should_renew(70));
+    assert!(!bundle(71, 29).should_renew(80));
+    assert!(bundle(100, 0).should_renew(99));
 }
 
 /// Test EST configuration serialization/deserialization for config files.
@@ -166,6 +133,7 @@ fn test_est_config_serde() -> Result<()> {
         password_file: None,
         client_cert_path: Some(PathBuf::from("/etc/tacacs/est-client.crt")),
         client_key_path: Some(PathBuf::from("/etc/tacacs/est-client.key")),
+        server_ca_path: None,
         ca_label: Some("RA".to_string()),
         common_name: "tacacs.example.com".to_string(),
         organization: Some("Example Org".to_string()),
@@ -203,9 +171,10 @@ async fn test_certificate_bundle_no_ca_chain() -> Result<()> {
 
     let bundle = CertificateBundle {
         cert_pem: b"CERT".to_vec(),
-        key_pem: b"KEY".to_vec(),
+        key_pem: b"KEY".to_vec().into(),
         ca_chain: None,
         serial_number: "no-ca".to_string(),
+        not_before: 0,
         expires_at: 1234567890,
     };
 
@@ -241,6 +210,7 @@ fn test_est_config_with_password_file() {
         password_file: Some(PathBuf::from("/etc/tacacs/est-password")),
         client_cert_path: None,
         client_key_path: None,
+        server_ca_path: None,
         ca_label: None,
         common_name: "tacacs.example.com".to_string(),
         organization: None,
@@ -258,38 +228,4 @@ fn test_est_config_with_password_file() {
         config.password_file,
         Some(PathBuf::from("/etc/tacacs/est-password"))
     );
-}
-
-/// Test renewal threshold boundary conditions.
-#[test]
-fn test_renewal_threshold_edge_cases() {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-
-    // Edge case 1: Certificate expires in exactly threshold time
-    let expires_100s = now + 100;
-    let bundle = CertificateBundle {
-        cert_pem: vec![],
-        key_pem: vec![],
-        ca_chain: None,
-        serial_number: "edge".to_string(),
-        expires_at: expires_100s,
-    };
-
-    // At exactly threshold (100%), should renew
-    assert!(bundle.should_renew(100));
-
-    // Just below threshold (99%), should NOT renew
-    assert!(!bundle.should_renew(99));
-
-    // Just above threshold (101%), should renew
-    assert!(bundle.should_renew(101));
-
-    // Edge case 2: Zero threshold
-    assert!(!bundle.should_renew(0));
-
-    // Edge case 3: Very high threshold
-    assert!(bundle.should_renew(200));
 }

@@ -266,16 +266,43 @@ The URL must be `https`, and the EST server must support TLS 1.3. New private ke
 are ECDSA P-384, so the CA must accept them, and so must the devices that connect
 to the TLS listener.
 
+Only the host and port of the URL are used. To select one of several CAs of the EST
+server, set `--est-ca-label`.
+
+Set `--est-server-ca-file` to a PEM file with the CAs that may sign the certificate
+of the EST server. No other CA is then trusted for EST. Without this option, every
+CA of the default trust store is accepted, and the server logs a warning.
+
+`--est-renewal-threshold-percent` is the percentage of the certificate lifetime that
+has elapsed when renewal starts. With the default of 70, a certificate that is valid
+for 100 days is renewed from day 70 on. The server also checks this after a restart,
+for the certificate that it finds on disk.
+
+The server replaces the certificate, key and CA files by renaming new files over them,
+so it must be able to write to their directories, and the files must not be mount
+points themselves. A key file that the server writes has mode 0600; for a key that it
+finds with wider permissions, it logs a warning. Intermediate certificates that the EST
+server supplies are stored after the server certificate. Only one server process may
+use the same files.
+
+The certificate request contains the common name and organization, and no subject
+alternative name; the CA must add one if the devices need it. The client certificate for
+the EST server is read when the server starts. A request that the EST server holds for
+manual approval is not collected later.
+A certificate that does not belong to the private key is refused, whether it comes
+from the EST server or from disk.
+
 ```bash
 usg-tacacs-server \
   --listen-tls 0.0.0.0:300 \
   --client-ca /etc/tacacs/client-ca.crt \
   --est-enabled \
-  --est-server-url https://est.example.com/.well-known/est \
+  --est-server-url https://est.example.com \
+  --est-server-ca-file /etc/tacacs/est-server-ca.crt \
   --est-username bootstrap \
   --est-password-file /etc/tacacs/est-password \
   --est-common-name tacacs-01.internal \
-  --est-renewal-threshold 70 \
+  --est-renewal-threshold-percent 70 \
   --policy /etc/tacacs/policy.json
 ```
 

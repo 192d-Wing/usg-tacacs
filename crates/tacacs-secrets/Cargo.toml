@@ -41,6 +41,9 @@ hex.workspace = true
 pem-rfc7468 = "1.0"
 x509-cert = { version = "0.3", features = ["pem"] }
 
+# Only for its `zeroize` feature: erases the key pairs that usg-est-client creates
+rcgen = { version = "0.14", default-features = false, features = ["zeroize"] }
+
 # Time handling
 time.workspace = true
 
@@ -48,7 +51,7 @@ time.workspace = true
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
-rcgen = "0.14"
+rcgen = { version = "0.14", features = ["x509-parser"] }
 tempfile = "3"
 tokio-test = "0.4"
 wiremock = "0.6"

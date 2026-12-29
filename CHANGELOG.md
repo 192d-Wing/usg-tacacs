@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+These changes concern servers that are started with `--est-enabled`. The Helm chart
+does not use this option.
+
+### Added
+
+- Added `--est-server-ca-file` (`EST_SERVER_CA_FILE`), which limits the CAs that may
+  sign the certificate of the EST server to those in a PEM file. Without it, the
+  server logs a warning and accepts the default trust store as before.
+
+### Changed
+
+- `--est-renewal-threshold-percent` is now the percentage of the whole certificate
+  lifetime that has elapsed when renewal starts. It accepts 1 to 99, and
+  `--est-renewal-check-interval-secs` no longer accepts 0. Check your values: with
+  another one, the server does not start.
+- `--est-ca-label` now selects the CA of the EST server. Remove the option if you set
+  it but use the default CA.
+- The server replaces the certificate, key, and CA files instead of overwriting them,
+  so it must be able to write to their directories. They must be three different files
+  and not mount points. The key file gets mode 0600, and the other two get 0644.
+- The certificate file now also contains the intermediate certificates.
+- The server refuses a certificate and key on disk that do not belong together.
+
+### Fixed
+
+- EST certificates are now renewed after a restart of the server, and at the
+  configured part of their lifetime. `--est-ca-label` is no longer ignored.
+- An interrupted renewal no longer leaves a certificate and key that do not belong
+  together: the next start completes or discards it.
+
+### Security
+
+- The server now refuses a certificate from the EST server that was issued for
+  another key or that is not valid at that time, and keeps the current certificate.
+  If the certificate becomes valid within two minutes, the server waits for it.
+- The EST provider no longer keeps the private key in memory and erases its own
+  copies after use. The TLS listener still holds the key while it runs. Debug output
+  leaves the key out, and each write sets mode 0600 on the key file.
+
 ## [0.84.0] - 2026-12-28
 
 **Upgrade note:** upgrade the TACACS-over-TLS servers and every host that uses
