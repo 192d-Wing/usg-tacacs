@@ -60,6 +60,7 @@
 
 use anyhow::{Context, Result};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio_rustls::rustls::{
     self, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
@@ -101,16 +102,18 @@ pub fn build_tls_config(
     }
 
     // NIST SC-23/IA-3: Require client certificate validation (mTLS)
-    let client_auth = WebPkiClientVerifier::builder(roots.into())
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let client_auth = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
         .build()
         .context("building client verifier")?;
 
     // NIST SC-8/SC-13: TLS 1.3 only - no fallback to older versions
-    let mut config: rustls::ServerConfig =
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_client_cert_verifier(client_auth)
-            .with_single_cert(certs, key)
-            .context("building TLS config")?;
+    let mut config: rustls::ServerConfig = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .context("selecting TLS 1.3")?
+        .with_client_cert_verifier(client_auth)
+        .with_single_cert(certs, key)
+        .context("building TLS config")?;
 
     config.alpn_protocols = vec![];
     Ok(config)

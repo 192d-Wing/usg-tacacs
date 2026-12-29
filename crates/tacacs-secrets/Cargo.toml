@@ -38,8 +38,8 @@ usg-est-client.workspace = true
 
 # EST dependencies
 hex.workspace = true
-pem-rfc7468 = "0.7"
-x509-cert = { version = "0.2", features = ["pem"] }
+pem-rfc7468 = "1.0"
+x509-cert = { version = "0.3", features = ["pem"] }
 
 # Time handling
 time.workspace = true
@@ -48,6 +48,7 @@ time.workspace = true
 zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
+rcgen = "0.14"
 tempfile = "3"
 tokio-test = "0.4"
 wiremock = "0.6"

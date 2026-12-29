@@ -120,7 +120,14 @@ impl SyslogForwarder {
 
         let root_store = Self::build_tls_root_store(self.config.tls_ca_file.as_deref())?;
 
-        let config_builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+        // A provider that the application has installed comes first.
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let config_builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("selecting TLS versions")?
+            .with_root_certificates(root_store);
 
         let tls_config = if let (Some(ref cert_file), Some(ref key_file)) =
             (&self.config.tls_client_cert, &self.config.tls_client_key)

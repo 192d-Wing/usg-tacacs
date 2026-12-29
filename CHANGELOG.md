@@ -74,6 +74,18 @@ the shared one in the same maintenance window. After the upgrade, check
   active. It logs a warning and refuses every source until reconciliation
   activates a NAD; no restart is needed. Without the JIT lease store, it still
   needs a shared secret or per-NAD secrets to start.
+- Updated `usg-est-client` from 1.0.3 to 3.0.0, which now comes from GitHub. This
+  concerns servers that are started with `--est-enabled`. The Helm chart does not
+  use this option.
+  - New private keys, renewals included, are ECDSA P-384 instead of P-256. Check
+    that your CA accepts P-384 before the upgrade. The TLS listener uses this
+    certificate too, so the TLS devices must also accept P-384.
+  - The EST server must support TLS 1.3. Until now, TLS 1.2 was enough.
+  - The server refuses an `--est-server-url` that is not `https`, and follows
+    redirects only within the same origin.
+- TLS connections now prefer key exchange with P-384 over X25519 and P-256, because
+  `rustls` 0.23.49 changed its order. A device that supports P-384 but starts with
+  X25519 needs one more round trip in the handshake.
 - Audit forwarders use `time` instead of the unmaintained `chrono`. JSON event
   timestamps stay RFC 3339 in UTC but omit trailing zeros in the fraction.
 
@@ -142,6 +154,9 @@ the shared one in the same maintenance window. After the upgrade, check
 - Updated dependencies with published advisories, among them `rustls`,
   `rustls-webpki`, `h2`, `tokio`, `serde_json`, `url`, `rustix` and `zip`, and
   did the same for the UI backend, whose lockfile matches its manifest again.
+- The new `usg-est-client` removes the versions of `crypto-bigint` and `rsa` with
+  known timing weaknesses (RUSTSEC-2026-0387 and RUSTSEC-2023-0071). Both were
+  used only for EST enrollment. The audit no longer ignores RUSTSEC-2023-0071.
 - PostgreSQL TLS connections now use the aws-lc-rs provider instead of *ring*.
 
 ## [0.83.0] - 2026-08-02

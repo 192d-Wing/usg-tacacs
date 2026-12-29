@@ -260,13 +260,17 @@ fn nad_connector(ca: &Path, cert: &Path, key: &Path) -> TlsConnector {
     roots
         .add(CertificateDer::from_pem_file(ca).unwrap())
         .unwrap();
-    let config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(
-            vec![CertificateDer::from_pem_file(cert).unwrap()],
-            PrivateKeyDer::from_pem_file(key).unwrap(),
-        )
-        .unwrap();
+    let config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots)
+    .with_client_auth_cert(
+        vec![CertificateDer::from_pem_file(cert).unwrap()],
+        PrivateKeyDer::from_pem_file(key).unwrap(),
+    )
+    .unwrap();
     TlsConnector::from(Arc::new(config))
 }
 

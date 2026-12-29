@@ -393,11 +393,17 @@ mod tests {
     fn server_acceptor(pki: &TestPki) -> TlsAcceptor {
         let mut roots = RootCertStore::empty();
         roots.add(pki.ca.clone()).unwrap();
-        let verifier = rustls::server::WebPkiClientVerifier::builder(roots.into())
-            .build()
-            .unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            roots.into(),
+            provider.clone(),
+        )
+        .build()
+        .unwrap();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.server_key.clone()));
-        let config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        let config = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![pki.server.clone()], key)
             .unwrap();
@@ -412,8 +418,12 @@ mod tests {
         } else {
             &[&rustls::version::TLS12][..]
         };
-        let builder =
-            ClientConfig::builder_with_protocol_versions(versions).with_root_certificates(roots);
+        let builder = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_root_certificates(roots);
         let config = if authenticate {
             let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pki.client_key.clone()));
             builder
