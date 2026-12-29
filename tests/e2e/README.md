@@ -1,7 +1,7 @@
 # TACACS+ E2E Interoperability Lab
 
 End-to-end test suite that validates the USG TACACS+ server against the
-Shrubbery `tac_plus` reference implementation.
+event-driven `tac_plus` as a reference implementation.
 
 ## Quick start
 
@@ -10,7 +10,7 @@ docker compose -f tests/e2e/compose.yaml up \
   --build --abort-on-container-exit --exit-code-from test-runner
 ```
 
-The exit code is **0** when every USG TACACS+ scenario passes, **1** otherwise.
+The exit code is **0** when every scenario passes on both servers, **1** otherwise.
 
 ## Architecture
 
@@ -38,15 +38,19 @@ denominator that `tac_plus` supports.
 | 2 | invalid_password     | PAP login with wrong password → FAIL              |
 | 3 | unknown_user         | PAP login for nonexistent user → FAIL/ERROR       |
 | 4 | empty_credentials    | Empty username and password → FAIL/ERROR          |
-| 5 | long_credentials     | 1000-char username/password → FAIL/ERROR          |
+| 5 | long_credentials     | 200-char username/password → FAIL/ERROR           |
 | 6 | secret_mismatch      | Wrong shared secret → crypto failure              |
 | 7 | author_permit        | `show version` authorized for alice → PASS        |
 | 8 | author_deny          | `reload` denied for bob → FAIL                   |
 | 9 | acct_start_stop      | Accounting START + STOP → SUCCESS                 |
-| 10| malformed_packet     | Garbage header/body → no crash                   |
-| 11| truncated_packet     | Header claims 100 bytes, body is 4 → no crash    |
-| 12| invalid_length       | Header claims 4 GB length → no OOM crash          |
-| 13| concurrent_burst     | 20 simultaneous PAP requests → all PASS           |
+| 10| acct_text_task_id    | The same with a non-numeric `task_id` → SUCCESS   |
+| 11| malformed_packet     | Garbage header/body → no crash                   |
+| 12| truncated_packet     | Header claims 100 bytes, body is 4 → no crash    |
+| 13| invalid_length       | Header claims 4 GB length → no OOM crash          |
+| 14| concurrent_burst     | 20 simultaneous PAP requests → all PASS           |
+
+The policy sets its login messages to the empty string on purpose: logins must
+work with such a policy too.
 
 ## Artifacts
 
@@ -61,7 +65,7 @@ After a run, `tests/e2e/artifacts/` contains:
 |------|---------|
 | `config/usg-tacacs/policy.json` | Authorization policy for USG server |
 | `config/usg-tacacs/policy.schema.json` | JSON Schema for policy validation |
-| `config/tac_plus/tac_plus.conf` | Shrubbery tac_plus configuration |
+| `config/tac_plus/tac_plus.cfg` | Event-driven tac_plus configuration |
 
 Both servers are configured with:
 
@@ -102,13 +106,13 @@ e2e-interop:
 
 ## Known differences between servers
 
-Shrubbery `tac_plus` and USG TACACS+ may differ in:
+The event-driven `tac_plus` and USG TACACS+ may differ in:
 
 1. **Authorization response codes** — `tac_plus` may return `PASS_ADD`
    vs `PASS_REPL`; both are valid PASS outcomes.
 2. **Error vs Fail for unknown users** — some servers return
    `AUTHEN_STATUS_ERROR`, others `AUTHEN_STATUS_FAIL`.
-3. **Accounting** — `tac_plus` writes to a file; USG TACACS+ uses
+3. **Accounting** — `tac_plus` writes to its log; USG TACACS+ uses
    structured audit forwarding. Both return `SUCCESS`.
 4. **Malformed packet handling** — `tac_plus` may silently close;
    USG TACACS+ may send an error response. Both are acceptable.

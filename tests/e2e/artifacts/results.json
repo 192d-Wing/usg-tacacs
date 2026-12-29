@@ -5,8 +5,8 @@
       "detail": "status=1 (PASS)"
     },
     "tac_plus": {
-      "ok": false,
-      "detail": "status=65 (UNKNOWN: 65)"
+      "ok": true,
+      "detail": "status=1 (PASS)"
     }
   },
   "invalid_password": {
@@ -15,8 +15,8 @@
       "detail": "status=2 (FAIL)"
     },
     "tac_plus": {
-      "ok": false,
-      "detail": "status=38 (UNKNOWN: 38)"
+      "ok": true,
+      "detail": "status=2 (FAIL)"
     }
   },
   "unknown_user": {
@@ -25,8 +25,8 @@
       "detail": "status=2 (FAIL)"
     },
     "tac_plus": {
-      "ok": false,
-      "detail": "status=253 (UNKNOWN: 253)"
+      "ok": true,
+      "detail": "status=2 (FAIL)"
     }
   },
   "empty_credentials": {
@@ -35,8 +35,8 @@
       "detail": "status=7 (ERROR)"
     },
     "tac_plus": {
-      "ok": false,
-      "detail": "status=244 (UNKNOWN: 244)"
+      "ok": true,
+      "detail": "status=7 (ERROR)"
     }
   },
   "long_credentials": {
@@ -45,8 +45,8 @@
       "detail": "status=2 (FAIL)"
     },
     "tac_plus": {
-      "ok": false,
-      "detail": "status=161 (UNKNOWN: 161)"
+      "ok": true,
+      "detail": "status=2 (FAIL)"
     }
   },
   "secret_mismatch": {
@@ -56,17 +56,17 @@
     },
     "tac_plus": {
       "ok": true,
-      "detail": "status=157 (should not PASS)"
+      "detail": "status=73 (should not PASS)"
     }
   },
   "author_permit": {
     "usg-tacacs": {
       "ok": true,
-      "detail": "status=2 (REPL)"
+      "detail": "status=1 (PASS)"
     },
     "tac_plus": {
-      "ok": false,
-      "detail": "EXCEPTION: error: unpack requires a buffer of 88 bytes"
+      "ok": true,
+      "detail": "status=1 (PASS)"
     }
   },
   "author_deny": {
@@ -75,18 +75,28 @@
       "detail": "status=16 (FAIL)"
     },
     "tac_plus": {
-      "ok": false,
-      "detail": "EXCEPTION: error: unpack requires a buffer of 224 bytes"
+      "ok": true,
+      "detail": "status=16 (FAIL)"
     }
   },
   "acct_start_stop": {
     "usg-tacacs": {
       "ok": true,
-      "detail": "start=2 stop=2"
+      "detail": "start=1 stop=1"
     },
     "tac_plus": {
-      "ok": false,
-      "detail": "start=50 stop=227"
+      "ok": true,
+      "detail": "start=1 stop=1"
+    }
+  },
+  "acct_text_task_id": {
+    "usg-tacacs": {
+      "ok": true,
+      "detail": "start=1 stop=1"
+    },
+    "tac_plus": {
+      "ok": true,
+      "detail": "start=1 stop=1"
     }
   },
   "malformed_packet": {
@@ -125,8 +135,8 @@
       "detail": "pass=20/20"
     },
     "tac_plus": {
-      "ok": false,
-      "detail": "pass=0/20"
+      "ok": true,
+      "detail": "pass=20/20"
     }
   }
 }

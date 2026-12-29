@@ -1,18 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # Multi-arch build of usg-tacacs for e2e testing.
-FROM rust:alpine AS builder
+#
+# Same toolchain as the release build (container/Dockerfile.arm64). The AWS-LC
+# FIPS module needs cmake and Go.
+FROM docker.io/library/rust:1.95-bookworm AS builder
 
-RUN apk add --no-cache musl-dev openssl-dev pkgconfig build-base openssl-libs-static
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends \
+       build-essential \
+       cmake \
+       golang \
+       libssl-dev \
+       perl \
+       pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+ENV OPENSSL_STATIC=1
 
 WORKDIR /app
 COPY . .
-RUN cargo build --release -p usg-tacacs-server
+RUN cargo build --locked --release -p usg-tacacs-server
 
-FROM alpine:latest
-RUN apk add --no-cache ca-certificates
+FROM docker.io/library/debian:bookworm-slim
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends ca-certificates libssl3 \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 
-RUN adduser -D -H -s /sbin/nologin tacacs
+RUN useradd --no-create-home --shell /usr/sbin/nologin tacacs
 USER tacacs
 
 COPY --from=builder /app/target/release/usg-tacacs-server /usr/local/bin/usg-tacacs
