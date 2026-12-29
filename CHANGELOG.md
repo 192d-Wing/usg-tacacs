@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.84.0] - 2026-12-28
+
 **Upgrade note:** upgrade the TACACS-over-TLS servers and every host that uses
 the `tacacs-openssh` helpers in the same maintenance window. A helper and a TLS
 server from different sides of this change refuse each other, so logins through
