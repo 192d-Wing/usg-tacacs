@@ -863,7 +863,8 @@ async fn legacy_login_works_with_empty_policy_messages() {
     context.policy = Arc::new(RwLock::new(engine));
     let lab = LegacyLab::start_with(context, Some(Ipv4Addr::LOCALHOST.into()), None);
 
-    for (password, expected) in [(PASSWORD.as_str(), 0x01), ("wrong", 0x02)] {
+    let wrong = uuid::Uuid::new_v4().simple().to_string();
+    for (password, expected) in [(PASSWORD.as_str(), 0x01), (wrong.as_str(), 0x02)] {
         let mut stream = lab.connect().await;
         let reply = legacy_login_with(&mut stream, 0, password).await;
         assert_eq!((reply.status, reply.server_msg.as_str()), (expected, ""));
