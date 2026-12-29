@@ -63,6 +63,7 @@ use tokio::sync::{RwLock, broadcast, oneshot};
 use tracing::{debug, error, info, warn};
 use usg_est_client::csr::CsrBuilder;
 use usg_est_client::{EnrollmentResponse, EstClient, EstClientConfig};
+use x509_cert::Certificate;
 use x509_cert::der::Encode;
 
 /// Certificate bundle from EST enrollment.
@@ -287,29 +288,9 @@ impl EstProvider {
             }
         };
 
-        let cert_der = certificate.to_der()?;
-        let cert_pem =
-            pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, &cert_der)
-                .map_err(|e| anyhow::anyhow!("failed to encode certificate to PEM: {}", e))?;
-
-        let key_pem = key_pair.serialize_pem();
-        let ca_chain = self.fetch_ca_chain().await?;
-
-        let serial = hex::encode(certificate.tbs_certificate.serial_number.as_bytes());
-        let expires = certificate
-            .tbs_certificate
-            .validity
-            .not_after
-            .to_unix_duration()
-            .as_secs();
-
-        let bundle = CertificateBundle {
-            cert_pem: cert_pem.into_bytes(),
-            key_pem: key_pem.into_bytes(),
-            ca_chain,
-            serial_number: serial,
-            expires_at: expires,
-        };
+        let bundle = self
+            .issued_bundle(&certificate, key_pair.serialize_pem())
+            .await?;
 
         self.store_bundle(bundle.clone()).await?;
 
@@ -354,7 +335,6 @@ impl EstProvider {
 
     /// Parse certificate metadata (serial number and expiration) from PEM.
     fn parse_cert_metadata(cert_pem: &[u8]) -> Result<(String, u64)> {
-        use x509_cert::Certificate;
         use x509_cert::der::Decode;
 
         // Parse PEM to get DER
@@ -376,14 +356,36 @@ impl EstProvider {
         // Parse DER to X.509 certificate
         let cert = Certificate::from_der(&cert_der).context("failed to parse X.509 certificate")?;
 
-        // Extract serial number
-        let serial_hex = hex::encode(cert.tbs_certificate.serial_number.as_bytes());
+        Ok(Self::cert_metadata(&cert))
+    }
 
-        // Extract expiration (notAfter)
-        let not_after = cert.tbs_certificate.validity.not_after.to_unix_duration();
-        let expires_at = not_after.as_secs();
+    /// Serial number (hexadecimal) and expiration (notAfter, Unix seconds).
+    fn cert_metadata(cert: &Certificate) -> (String, u64) {
+        let tbs = cert.tbs_certificate();
+        let expires_at = tbs.validity().not_after.to_unix_duration().as_secs();
+        (hex::encode(tbs.serial_number().as_bytes()), expires_at)
+    }
 
-        Ok((serial_hex, expires_at))
+    /// Bundle an issued certificate with its key and the current CA chain.
+    async fn issued_bundle(
+        &self,
+        certificate: &Certificate,
+        key_pem: String,
+    ) -> Result<CertificateBundle> {
+        let cert_der = certificate.to_der()?;
+        let cert_pem =
+            pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, &cert_der)
+                .map_err(|e| anyhow::anyhow!("failed to encode certificate to PEM: {}", e))?;
+        let ca_chain = self.fetch_ca_chain().await?;
+        let (serial_number, expires_at) = Self::cert_metadata(certificate);
+
+        Ok(CertificateBundle {
+            cert_pem: cert_pem.into_bytes(),
+            key_pem: key_pem.into_bytes(),
+            ca_chain,
+            serial_number,
+            expires_at,
+        })
     }
 
     /// Check certificate expiration and renew if necessary.
@@ -460,29 +462,9 @@ impl EstProvider {
             }
         };
 
-        let cert_der = certificate.to_der()?;
-        let cert_pem =
-            pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, &cert_der)
-                .map_err(|e| anyhow::anyhow!("failed to encode certificate to PEM: {}", e))?;
-
-        let key_pem = key_pair.serialize_pem();
-        let ca_chain = self.fetch_ca_chain().await?;
-
-        let serial = hex::encode(certificate.tbs_certificate.serial_number.as_bytes());
-        let expires = certificate
-            .tbs_certificate
-            .validity
-            .not_after
-            .to_unix_duration()
-            .as_secs();
-
-        let new_bundle = CertificateBundle {
-            cert_pem: cert_pem.into_bytes(),
-            key_pem: key_pem.into_bytes(),
-            ca_chain,
-            serial_number: serial,
-            expires_at: expires,
-        };
+        let new_bundle = self
+            .issued_bundle(&certificate, key_pair.serialize_pem())
+            .await?;
 
         self.update_bundle(new_bundle.clone()).await?;
 
@@ -635,6 +617,46 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.renewal_threshold_percent, 70);
         assert_eq!(config.renewal_check_interval_secs, 3600);
+    }
+
+    /// `EstClient` 3.0.0 and later: credentials never leave over plain HTTP.
+    #[tokio::test]
+    async fn est_provider_refuses_a_server_url_without_https() {
+        let provider = |url: &str| {
+            EstProvider::new(EstConfig {
+                server_url: url.to_owned(),
+                ..EstConfig::default()
+            })
+        };
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        assert!(provider("http://est.example.mil").await.is_err());
+        assert!(provider("https://est.example.mil").await.is_ok());
+    }
+
+    /// The type of a new key depends on the default of `CsrBuilder`.
+    #[test]
+    fn new_keys_are_p384() {
+        let (csr, key) = CsrBuilder::new()
+            .common_name("tacacs-01.example.mil")
+            .build()
+            .unwrap();
+        assert!(!csr.is_empty());
+        assert!(key.is_compatible(&rcgen::PKCS_ECDSA_P384_SHA384));
+    }
+
+    #[test]
+    fn metadata_comes_from_the_certificate() {
+        const NOT_AFTER: i64 = 2_000_000_000;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params =
+            rcgen::CertificateParams::new(vec!["tacacs-01.example.mil".into()]).unwrap();
+        params.serial_number = Some(vec![0x01, 0xab, 0x3c].into());
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(NOT_AFTER).unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+
+        let metadata = EstProvider::parse_cert_metadata(pem.as_bytes()).unwrap();
+        assert_eq!(metadata, ("01ab3c".to_owned(), NOT_AFTER as u64));
+        assert!(EstProvider::parse_cert_metadata(b"no certificate").is_err());
     }
 
     #[test]

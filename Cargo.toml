@@ -65,7 +65,7 @@ aws-lc-rs = { version = "1.17", features = ["fips"] }
 zeroize = "1.8"
 
 # EST client for zero-touch certificate provisioning
-usg-est-client = { git = "https://gitlab.com/192d-wing/usg-est-client.git", features = [
+usg-est-client = { git = "https://github.com/192d-Wing/usg-est-client.git", tag = "v3.0.0", features = [
   "csr-gen",
   "renewal",
 ] }

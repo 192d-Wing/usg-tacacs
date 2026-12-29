@@ -126,9 +126,14 @@ impl TlsClientConfigBuilder {
         }
 
         // NIST SC-8/SC-13: TLS 1.3 only - no fallback to older versions
-        let config_builder =
-            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-                .with_root_certificates(self.root_certs);
+        // A provider that the application has installed comes first.
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let config_builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .context("selecting TLS 1.3")?
+            .with_root_certificates(self.root_certs);
 
         let config = if let Some((certs, key)) = self.client_cert {
             config_builder
