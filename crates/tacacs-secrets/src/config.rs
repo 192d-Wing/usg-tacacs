@@ -271,9 +271,14 @@ pub struct EstConfig {
 /// | IA-5 | Authenticator Management | Prevents credential exposure in debug/log output |
 impl std::fmt::Debug for EstConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A URL with a user name or password is refused, but may be printed before that.
+        let server_url = match self.server_url.contains('@') {
+            true => "[REDACTED]",
+            false => &self.server_url,
+        };
         f.debug_struct("EstConfig")
             .field("enabled", &self.enabled)
-            .field("server_url", &self.server_url)
+            .field("server_url", &server_url)
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
             .field("password_file", &self.password_file)
@@ -432,6 +437,15 @@ mod tests {
             Some("NYC01".to_string())
         );
         assert!(parsed.pki.as_ref().unwrap().enabled);
+    }
+
+    #[test]
+    fn est_debug_output_leaves_out_a_url_with_a_password() {
+        let config = EstConfig {
+            server_url: "https://user:pass-1@est.example.com".to_string(),
+            ..EstConfig::default()
+        };
+        assert!(!format!("{config:?}").contains("pass-1"));
     }
 
     #[test]

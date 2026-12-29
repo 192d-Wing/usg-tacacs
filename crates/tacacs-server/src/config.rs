@@ -843,14 +843,10 @@ pub fn build_est_config(
         .as_ref()
         .ok_or_else(|| "EST enabled but --est-common-name not provided".to_string())?;
 
-    // Resolve password from file or CLI/env
-    let password = if let Some(ref pwd_file) = args.est_password_file {
-        Some(
-            read_secret_file(pwd_file)
-                .map_err(|e| format!("failed to read EST password file {:?}: {}", pwd_file, e))?,
-        )
-    } else {
-        args.est_password.clone()
+    // The provider reads the file for each request, so that the password can change.
+    let password = match args.est_password_file {
+        Some(_) => None,
+        None => args.est_password.clone(),
     };
 
     let config = usg_tacacs_secrets::EstConfig {
@@ -2141,6 +2137,26 @@ mod tests {
         let result = read_secret_file(&file.path().to_path_buf());
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("empty"));
+    }
+
+    /// A password from the start would hide a later change of the file.
+    #[test]
+    fn est_password_file_is_left_to_the_provider() {
+        let args = Args::try_parse_from([
+            "usg-tacacs",
+            "--est-enabled",
+            "--est-server-url=https://est.example.com",
+            "--est-common-name=tacacs-01",
+            "--est-password-file=/run/est-password",
+        ]);
+        let mut args = args.unwrap();
+        args.est_password = Some("inline".to_string());
+        let config = build_est_config(&args).unwrap().unwrap();
+        assert_eq!(config.password, None);
+        assert_eq!(config.password_file, Some("/run/est-password".into()));
+        args.est_password_file = None;
+        let config = build_est_config(&args).unwrap().unwrap();
+        assert_eq!(config.password.as_deref(), Some("inline"));
     }
 
     #[test]

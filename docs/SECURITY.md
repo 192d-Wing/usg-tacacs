@@ -282,13 +282,34 @@ The server replaces the certificate, key and CA files by renaming new files over
 so it must be able to write to their directories, and the files must not be mount
 points themselves. A key file that the server writes has mode 0600; for a key that it
 finds with wider permissions, it logs a warning. Intermediate certificates that the EST
-server supplies are stored after the server certificate. Only one server process may
-use the same files.
+server supplies are stored after the server certificate. A file with `.lock` added to
+the name of the key file keeps two server processes from writing at the same time.
 
-The certificate request contains the common name and organization, and no subject
-alternative name; the CA must add one if the devices need it. The client certificate for
-the EST server is read when the server starts. A request that the EST server holds for
-manual approval is not collected later.
+A new request contains the common name, also as subject alternative name if it is a DNS
+name or an IP address, and the organization. A renewal repeats the subject and the
+alternative names of the current certificate. If `--est-common-name` has changed, the
+server enrolls again.
+
+If the EST server waits for a manual approval, the server keeps the request with its
+private key in a file with `.pending` added to the name of the key file (mode 0600). It
+sends the same request again after the time that the EST server gives, but at least once
+a day. A restarted server asks at once. At the first enrollment, the server waits up to
+`--est-bootstrap-timeout-secs`.
+
+The server drops the pending request when the EST server refuses it. HTTP status 403,
+404, 408, 429 and 5xx can be temporary, so they end the request only when the last
+"pending" answer is more than 7 days old. To send a new request earlier, delete the `.pending` file.
+
+The client certificate, its key and the password file for the EST server are read for
+each request. `--est-server-url` must not contain a user name or password.
+
+Do not use the file of `--est-ca-cert-path` also for `--client-ca`, `--tls-trust-root`
+or `--api-client-ca`: the EST server would then decide which client certificates are
+accepted. The server logs a warning.
+
+If the TLS listener cannot load a renewed certificate, it tries again every minute and
+uses the old one until then.
+
 A certificate that does not belong to the private key is refused, whether it comes
 from the EST server or from disk.
 
