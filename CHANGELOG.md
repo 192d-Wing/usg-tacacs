@@ -115,6 +115,16 @@ the shared one in the same maintenance window. After the upgrade, check
   the JIT lease store.
 - A YAML configuration with `spec.jit` whose NADs all use TLS now starts, in
   every role.
+- Logins now get a reply when the policy sets `ascii_messages.failure` to an
+  empty string. Before, the server closed the connection without a reply, also
+  after a correct password.
+- Accounting records are now accepted with a `task_id` of any format, as RFC 8907
+  section 8.3 requires. Before, a value that was not a number of at most 32 bits
+  got an ERROR reply and was audited as `acct_rfc_invalid`. The check for a reused
+  `task_id` compares the value as sent.
+- The end-to-end lab in `tests/e2e` builds again, configures its `tac_plus`
+  server, and no longer counts an ERROR reply to accounting or authorization
+  as a pass.
 
 ### Security
 

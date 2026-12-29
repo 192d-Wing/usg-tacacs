@@ -3,7 +3,7 @@
 """TACACS+ E2E interoperability test runner.
 
 Executes authentication, authorization, and accounting scenarios against
-both the USG TACACS+ server and Shrubbery tac_plus, producing a
+both the USG TACACS+ server and the event-driven tac_plus, producing a
 pass/fail interoperability matrix.
 """
 
@@ -164,32 +164,39 @@ def test_secret_mismatch(host, port, _label):
 def test_author_permit(host, port, _label):
     """Authorize 'show version' for alice — should be permitted."""
     reply = author_cmd(host, port, SECRET, "alice", ["show", "version"])
-    # PASS_ADD(1), PASS_REPL(2), or ERROR(17) are acceptable non-crash
-    # responses. ERROR may occur if the server requires prior authn.
-    ok = reply.valid or reply.status in (1, 2, 17)
+    # PASS_ADD(1) or PASS_REPL(2); an ERROR is not a permission.
+    ok = reply.status in (1, 2)
     return ok, f"status={reply.status} ({reply.human_status})"
 
 
 def test_author_deny(host, port, _label):
     """Authorize 'reload' for bob — should be denied."""
     reply = author_cmd(host, port, SECRET, "bob", ["reload"])
-    # FAIL(16), ERROR(17), or any non-PASS is acceptable.
-    ok = not reply.valid
+    # FAIL(16); an ERROR(17) is not a decision.
+    ok = reply.status == 16
     return ok, f"status={reply.status} ({reply.human_status})"
 
 
-def test_acct_start_stop(host, port, _label):
-    """Send accounting START + STOP pair."""
+def acct_start_stop(host, port, task_id):
+    """Send an accounting START + STOP pair; both must get SUCCESS(1)."""
     r1 = acct_request(
-        host, port, SECRET, "alice", TAC_PLUS_ACCT_FLAG_START, "e2e-42"
+        host, port, SECRET, "alice", TAC_PLUS_ACCT_FLAG_START, task_id
     )
     r2 = acct_request(
-        host, port, SECRET, "alice", TAC_PLUS_ACCT_FLAG_STOP, "e2e-42"
+        host, port, SECRET, "alice", TAC_PLUS_ACCT_FLAG_STOP, task_id
     )
-    # SUCCESS(1) or ERROR(2) are acceptable; garbled values indicate
-    # a crypto mismatch that needs investigation.
-    ok = r1.status in (1, 2) and r2.status in (1, 2)
+    ok = r1.status == 1 and r2.status == 1
     return ok, f"start={r1.status} stop={r2.status}"
+
+
+def test_acct_start_stop(host, port, _label):
+    """Accounting with a numeric task_id."""
+    return acct_start_stop(host, port, "42")
+
+
+def test_acct_text_task_id(host, port, _label):
+    """Accounting with a task_id that is not a number (RFC 8907 8.3)."""
+    return acct_start_stop(host, port, "e2e-42")
 
 
 def test_malformed_packet(host, port, _label):
@@ -248,6 +255,7 @@ SCENARIOS = [
     ("author_permit", test_author_permit),
     ("author_deny", test_author_deny),
     ("acct_start_stop", test_acct_start_stop),
+    ("acct_text_task_id", test_acct_text_task_id),
     ("malformed_packet", test_malformed_packet),
     ("truncated_packet", test_truncated_packet),
     ("invalid_length", test_invalid_length),
@@ -296,7 +304,8 @@ def execute_scenarios(results):
                 "ok": ok, "detail": detail,
             }
             print(f"  [{tag}] {label:45s}  {detail}")
-        if not results[scenario_name]["usg-tacacs"]["ok"]:
+        # A failure of the reference means that nothing was compared.
+        if not all(r["ok"] for r in results[scenario_name].values()):
             any_failure = True
     return any_failure
 
@@ -406,9 +415,9 @@ def run_all():
     print(f"\nArtifacts written to {ARTIFACTS}/")
 
     if any_failure:
-        print("\nRESULT: FAIL (usg-tacacs had test failures)")
+        print("\nRESULT: FAIL (at least one scenario failed)")
         return 1
-    print("\nRESULT: PASS (all usg-tacacs tests passed)")
+    print("\nRESULT: PASS (all scenarios passed on every server)")
     return 0
 
 
@@ -565,9 +574,9 @@ def run_all():
     print(f"\nArtifacts written to {ARTIFACTS}/")
 
     if any_failure or router_failure:
-        print("\nRESULT: FAIL (usg-tacacs had test failures)")
+        print("\nRESULT: FAIL (at least one scenario failed)")
         return 1
-    print("\nRESULT: PASS (all usg-tacacs tests passed)")
+    print("\nRESULT: PASS (all scenarios passed on every server)")
     return 0
 
 

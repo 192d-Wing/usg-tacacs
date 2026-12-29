@@ -4,10 +4,10 @@
 # Run with:
 #   docker compose -f tests/e2e/compose.yaml up --build --abort-on-container-exit --exit-code-from test-runner
 #
-# This lab tests the USG TACACS+ server against Shrubbery tac_plus as a
+# This lab tests the USG TACACS+ server against the event-driven tac_plus as a
 # reference implementation.  Both servers are configured with identical
 # credentials, shared secret, and (where possible) equivalent authorization
-# policies.  A Python test-runner drives all 12 test scenarios and produces
+# policies.  A Python test-runner drives all test scenarios and produces
 # a pass/fail interoperability matrix in tests/e2e/artifacts/.
 
 services:
@@ -45,21 +45,26 @@ services:
     volumes:
       - ./config/usg-tacacs/policy.json:/etc/usg-tacacs/policy.json:ro
       - ./config/usg-tacacs/policy.schema.json:/etc/usg-tacacs/policy.schema.json:ro
+    # The server runs without root and listens on port 49.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
     networks:
       tacacs-e2e:
         ipv4_address: 172.30.0.10
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 49 || exit 1"]
+      test: ["CMD", "bash", "-c", "echo >/dev/tcp/127.0.0.1/49"]
       interval: 2s
       timeout: 5s
       retries: 30
       start_period: 10s
 
-  # ---------- Shrubbery tac_plus reference server ----------
+  # ---------- Event-driven tac_plus reference server ----------
+  # The image exists for amd64 only; other hosts need emulation.
   tac-plus:
-    image: docker.io/lfkeitel/tacacs_plus:latest
+    image: docker.io/lfkeitel/tacacs_plus@sha256:2edae8e317e5af0c2d5b7125acdc1eade49468ddc27eea89407cb11cbaff836d
+    platform: linux/amd64
     volumes:
-      - ./config/tac_plus/tac_plus.conf:/etc/tac_plus/tac_plus.conf:ro
+      - ./config/tac_plus/tac_plus.cfg:/etc/tac_plus/tac_plus.cfg:ro
     networks:
       tacacs-e2e:
         ipv4_address: 172.30.0.11
@@ -127,6 +132,9 @@ services:
     volumes:
       - ./config/usg-tacacs/policy-device.json:/etc/usg-tacacs/policy-device.json:ro
       - ./config/usg-tacacs/policy.schema.json:/etc/usg-tacacs/policy.schema.json:ro
+    # The server runs without root and listens on port 49.
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
     networks:
       tacacs-e2e:
         ipv4_address: 172.30.0.21
@@ -134,7 +142,7 @@ services:
       mock-icam:
         condition: service_healthy
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 49 || exit 1"]
+      test: ["CMD", "bash", "-c", "echo >/dev/tcp/127.0.0.1/49"]
       interval: 2s
       timeout: 5s
       retries: 30

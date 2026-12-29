@@ -892,6 +892,13 @@ fn validate_acct_required_attrs(
 }
 
 /// Validate numeric accounting attributes and status code ranges.
+///
+/// `task_id` is not one of them: RFC 8907 §8.3 forbids servers to make
+/// assumptions about its format.
+///
+/// # NIST Controls
+/// - **SI-10 (Information Input Validation)**: Checks the attributes with a numeric type
+/// - **AU-12 (Audit Record Generation)**: A record is not lost for its task_id format
 fn validate_acct_numeric_attrs(is_stop: bool, req: &AccountingRequest) -> Result<(), &'static str> {
     let attrs = req.attributes();
     let parse_u32 = |key: &str| -> Result<Option<u32>, &'static str> {
@@ -908,8 +915,7 @@ fn validate_acct_numeric_attrs(is_stop: bool, req: &AccountingRequest) -> Result
         Ok(None)
     };
 
-    // Validate required numeric fields
-    parse_u32("task_id")?;
+    // Validate numeric fields
     parse_u32("elapsed_time")?;
 
     if let Some(code) = parse_u32("status")? {
@@ -2374,11 +2380,12 @@ fn track_task_id(
     peer: &str,
 ) -> Result<(), &'static str> {
     let attrs = request.attributes();
-    let task_id: Option<u32> = attrs
+    // RFC 8907 §8.3: compare the value as sent, whatever its format is.
+    let task_id = attrs
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("task_id"))
         .and_then(|a| a.value.as_deref())
-        .and_then(|v| v.parse().ok());
+        .filter(|value| !value.is_empty()); // identifies no task
     if let Some(tid) = task_id {
         if request.flags & ACCT_FLAG_START != 0 {
             task_tracker.start(tid)?;
@@ -3804,11 +3811,13 @@ const DEFAULT_AUTH_FAILURE_MSG: &str = "invalid credentials";
 /// disclosure / AC-7). The real "lockout" reason is preserved in the audit log
 /// because `log_terminal_authen_status` runs before this sanitization. No-op
 /// for non-FAIL replies and for failures that do not reveal lockout state.
+///
+/// `failure_msg` may be empty: a policy can turn the failure text off.
+///
+/// # NIST Controls
+/// - **AC-7 (Unsuccessful Logon Attempts)**: The reply does not name a lockout
+/// - **IA-6 (Authenticator Feedback)**: The lockout text is replaced
 fn sanitize_locked_out_message(reply: &mut AuthenReply, failure_msg: &str) {
-    assert!(
-        !failure_msg.is_empty(),
-        "generic failure message must not be empty"
-    );
     if reply.status != AUTHEN_STATUS_FAIL {
         return;
     }
@@ -5296,6 +5305,17 @@ mod lockout_message_tests {
         assert_eq!(r.server_msg, "locked out");
     }
 
+    /// A policy with an empty failure message removes the lockout text too.
+    #[test]
+    fn empty_failure_message_masks_lockout_with_no_text() {
+        for text in ["authentication locked out", ""] {
+            let mut r = fail(text);
+            sanitize_locked_out_message(&mut r, "");
+            assert_eq!(r.status, AUTHEN_STATUS_FAIL);
+            assert_eq!(r.server_msg, "");
+        }
+    }
+
     #[test]
     fn parse_peer_ip_handles_v4_v6_and_mapped() {
         assert_eq!(
@@ -5339,6 +5359,41 @@ mod acct_semantics_tests {
         let req = AccountingRequest::builder(123, ACCT_FLAG_STOP).with_service("shell");
         let err = validate_accounting_semantics(&req).unwrap_err();
         assert!(err.contains("task_id"));
+    }
+
+    /// RFC 8907 §8.3: no assumptions about the format of a task_id. The other
+    /// numeric attributes are still checked.
+    #[test]
+    fn task_id_of_any_format_passes_semantics() {
+        for task_id in ["e2e-42", "0x2A", "4294967296", ""] {
+            let req = AccountingRequest::builder(123, ACCT_FLAG_STOP)
+                .with_service("shell")
+                .with_task_id(task_id);
+            assert_eq!(validate_accounting_semantics(&req), Ok(()), "{task_id}");
+            let bad = req.add_arg("elapsed_time=soon".to_string());
+            assert!(validate_accounting_semantics(&bad).is_err());
+        }
+    }
+
+    /// A task_id that is not a number is tracked like any other.
+    #[test]
+    fn reuse_of_a_text_task_id_is_detected() {
+        let mut tracker = TaskIdTracker::default();
+        let request = |flags| {
+            AccountingRequest::builder(123, flags)
+                .with_service("shell")
+                .with_task_id("e2e-42")
+        };
+        let peer = "192.0.2.7:49";
+        assert!(track_task_id(&mut tracker, &request(ACCT_FLAG_START), peer).is_ok());
+        assert!(track_task_id(&mut tracker, &request(ACCT_FLAG_START), peer).is_err());
+        assert!(track_task_id(&mut tracker, &request(ACCT_FLAG_STOP), peer).is_ok());
+        assert!(track_task_id(&mut tracker, &request(ACCT_FLAG_START), peer).is_ok());
+
+        // An empty value names no task, so it is never a reuse.
+        let empty = request(ACCT_FLAG_START).with_task_id("");
+        assert!(track_task_id(&mut tracker, &empty, peer).is_ok());
+        assert!(track_task_id(&mut tracker, &empty, peer).is_ok());
     }
 
     // ============ Vendor-service (PaloAlto) authorization ============
