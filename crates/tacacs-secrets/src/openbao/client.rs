@@ -68,7 +68,7 @@ impl TokenState {
 }
 
 /// Generic OpenBao API response wrapper.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[allow(dead_code)]
 pub struct ApiResponse<T> {
     pub data: Option<T>,
@@ -80,7 +80,7 @@ pub struct ApiResponse<T> {
 }
 
 /// Authentication info from login response.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[allow(dead_code)]
 pub struct AuthInfo {
     pub client_token: String,

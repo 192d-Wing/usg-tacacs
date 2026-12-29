@@ -53,6 +53,10 @@ impl TestCa {
     fn pair(&self, name: &str, age: i64, left: i64) -> (String, KeyPair) {
         let key = p384();
         let mut params = CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
         params.not_before = OffsetDateTime::now_utc() - Days::days(age);
         params.not_after = OffsetDateTime::now_utc() + Days::days(left);
         let cert = params.signed_by(&key, &self.issuer).unwrap();
@@ -133,11 +137,18 @@ fn unbase64(text: &str) -> Vec<u8> {
     pem_rfc7468::decode_vec(pem.as_bytes()).unwrap().1
 }
 
+#[derive(Clone)]
 struct TestServer {
     url: String,
     ca: Arc<TestCa>,
     paths: Arc<Mutex<Vec<String>>>,
+    csrs: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Replies to send instead of a certificate, the last one first.
+    replies: Arc<Mutex<Vec<&'static str>>>,
 }
+
+/// Reply of an EST server that waits for a manual approval.
+const PENDING: &str = "202 Accepted\r\nRetry-After: 0";
 
 impl TestServer {
     fn start(issued: Issued) -> Self {
@@ -157,14 +168,21 @@ impl TestServer {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("https://{}", listener.local_addr().unwrap());
         let paths = Arc::new(Mutex::new(Vec::new()));
-        let (tls, thread_ca, thread_paths) = (Arc::new(tls), ca.clone(), paths.clone());
+        let server = Self {
+            url,
+            ca,
+            paths,
+            csrs: Arc::default(),
+            replies: Arc::default(),
+        };
+        let (tls, thread) = (Arc::new(tls), server.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 // A client that refuses the server certificate ends in an error here.
-                let _ = answer(stream, &tls, &thread_ca, &thread_paths, issued);
+                let _ = thread.answer(stream, &tls, issued);
             }
         });
-        Self { url, ca, paths }
+        server
     }
 
     fn paths(&self) -> Vec<String> {
@@ -195,46 +213,57 @@ impl TestServer {
         provider.bootstrap_enrollment().await.unwrap();
         provider
     }
-}
 
-fn answer(
-    tcp: TcpStream,
-    tls: &Arc<rustls::ServerConfig>,
-    ca: &TestCa,
-    paths: &Mutex<Vec<String>>,
-    issued: Issued,
-) -> std::io::Result<()> {
-    let session = rustls::ServerConnection::new(tls.clone()).unwrap();
-    let mut stream = BufReader::new(rustls::StreamOwned::new(session, tcp));
-    let mut line = String::new();
-    stream.read_line(&mut line)?;
-    let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
-    let mut length = 0;
-    while !line.trim().is_empty() {
-        line.clear();
+    fn answer(
+        &self,
+        tcp: TcpStream,
+        tls: &Arc<rustls::ServerConfig>,
+        issued: Issued,
+    ) -> std::io::Result<()> {
+        let session = rustls::ServerConnection::new(tls.clone()).unwrap();
+        let mut stream = BufReader::new(rustls::StreamOwned::new(session, tcp));
+        let mut line = String::new();
         stream.read_line(&mut line)?;
-        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = value.trim().parse().unwrap();
+        let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+        let mut length = 0;
+        while !line.trim().is_empty() {
+            line.clear();
+            stream.read_line(&mut line)?;
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
         }
-    }
-    let mut body = vec![0; length];
-    stream.read_exact(&mut body)?;
-    let certificate = if path.ends_with("cacerts") {
-        ca.der.clone()
-    } else {
-        ca.issue(&unbase64(std::str::from_utf8(&body).unwrap()), issued)
-    };
-    paths.lock().unwrap().push(path);
-    let reply = base64(&certs_only(&certificate));
-    let stream = stream.get_mut();
-    write!(
-        stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/pkcs7-mime; smime-type=certs-only\r\n\
+        let mut body = vec![0; length];
+        stream.read_exact(&mut body)?;
+        let mut other_reply = None;
+        let certificate = if path.ends_with("cacerts") {
+            self.ca.der.clone()
+        } else {
+            let csr = unbase64(std::str::from_utf8(&body).unwrap());
+            self.csrs.lock().unwrap().push(csr.clone());
+            other_reply = self.replies.lock().unwrap().pop();
+            self.ca.issue(&csr, issued)
+        };
+        self.paths.lock().unwrap().push(path);
+        let reply = base64(&certs_only(&certificate));
+        let stream = stream.get_mut();
+        if let Some(head) = other_reply {
+            write!(
+                stream,
+                "HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            stream.conn.send_close_notify();
+            return stream.flush();
+        }
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/pkcs7-mime; smime-type=certs-only\r\n\
          Content-Transfer-Encoding: base64\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
-        reply.len()
-    )?;
-    stream.conn.send_close_notify();
-    stream.flush()
+            reply.len()
+        )?;
+        stream.conn.send_close_notify();
+        stream.flush()
+    }
 }
 
 fn read_bundle(config: &EstConfig) -> Result<CertificateBundle> {
@@ -515,12 +544,270 @@ async fn est_provider_refuses_a_server_url_without_https() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     assert!(provider("http://est.example.mil").await.is_err());
     assert!(provider("https://est.example.mil").await.is_ok());
+    let error = provider("https://user:pass-1@est.example.mil").await.err();
+    let error = format!("{:#}", error.unwrap());
+    assert!(!error.contains("pass-1"), "{error}");
 }
 
-/// The type of a new key depends on the default of `CsrBuilder`.
+fn names(csr: &[u8]) -> (String, Vec<rcgen::SanType>) {
+    let request = x509_cert::request::CertReq::from_der(csr).unwrap();
+    let params = CertificateSigningRequestParams::from_der(&csr.into()).unwrap();
+    let names = params.params.subject_alt_names;
+    (request.info.subject.to_string(), names)
+}
+
+/// Fails also if the signature of the request is wrong.
 #[test]
-fn new_keys_are_p384() {
-    let (csr, key) = CsrBuilder::new().common_name(CN).build().unwrap();
-    assert!(!csr.is_empty());
+fn a_new_request_has_a_p384_key_and_the_common_name_as_alternative_name() {
+    let request = |name: &str| {
+        Request::enrollment(&EstConfig {
+            common_name: name.to_owned(),
+            ..EstConfig::default()
+        })
+        .unwrap()
+    };
+    let new = request(CN);
+    let key = KeyPair::from_pem(std::str::from_utf8(&new.key_pem).unwrap()).unwrap();
     assert!(key.is_compatible(&rcgen::PKCS_ECDSA_P384_SHA384));
+    let dns = rcgen::SanType::DnsName(CN.try_into().unwrap());
+    assert_eq!(names(&new.csr_der), (format!("CN={CN}"), vec![dns]));
+    let address = rcgen::SanType::IpAddress("192.0.2.1".parse().unwrap());
+    assert_eq!(names(&request("192.0.2.1").csr_der).1, [address]);
+    assert!(names(&request("TACACS server 1").csr_der).1.is_empty());
+}
+
+/// RFC 7030 section 4.2.2.
+#[tokio::test]
+async fn a_renewal_requests_the_names_of_the_current_certificate() {
+    let server = TestServer::start(Issued::Requested);
+    let dir = TempDir::new().unwrap();
+    let config = server.config(&dir);
+    let key = p384();
+    let alternative_names = vec![CN.to_owned(), "aaa.example.mil".to_owned()];
+    let mut params = CertificateParams::new(alternative_names).unwrap();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    for (kind, value) in [
+        (rcgen::DnType::OrganizationName, "Set by the CA"),
+        (rcgen::DnType::CommonName, CN),
+    ] {
+        params.distinguished_name.push(kind, value);
+    }
+    params.not_before = OffsetDateTime::now_utc() - Days::days(71);
+    params.not_after = OffsetDateTime::now_utc() + Days::days(29);
+    let expected = params.subject_alt_names.clone();
+    let cert = params.signed_by(&key, &server.ca.issuer).unwrap().pem();
+    std::fs::write(&config.cert_path, &cert).unwrap();
+    std::fs::write(&config.key_path, key.serialize_pem()).unwrap();
+
+    let provider = EstProvider::new(config).await.unwrap();
+    provider.bootstrap_enrollment().await.unwrap();
+    assert_eq!(provider.refresh().await.unwrap().len(), 1);
+
+    let subject = parse(&cert).tbs_certificate().subject().to_string();
+    assert_eq!(names(&server.csrs.lock().unwrap()[0]), (subject, expected));
+    assert_eq!(server.paths()[0], "/.well-known/est/simplereenroll");
+}
+
+#[tokio::test]
+async fn another_common_name_leads_to_a_new_enrollment() {
+    let server = TestServer::start(Issued::Requested);
+    let dir = TempDir::new().unwrap();
+    let mut provider = server.restarted(&dir, 71, 29).await;
+    provider.config.common_name = "tacacs-02.example.mil".to_owned();
+    assert_eq!(provider.refresh().await.unwrap().len(), 1);
+    assert_eq!(server.paths()[0], "/.well-known/est/simpleenroll");
+    assert!(
+        names(&server.csrs.lock().unwrap()[0])
+            .0
+            .contains("tacacs-02")
+    );
+}
+
+#[tokio::test]
+async fn a_pending_enrollment_is_collected_with_the_same_request() {
+    let server = TestServer::start(Issued::Requested);
+    server.replies.lock().unwrap().extend([PENDING, PENDING]);
+    let dir = TempDir::new().unwrap();
+    let provider = EstProvider::new(server.config(&dir)).await.unwrap();
+    provider.bootstrap_enrollment().await.unwrap();
+
+    let csrs = server.csrs.lock().unwrap().clone();
+    assert_eq!(csrs.len(), 3);
+    assert!(csrs.iter().all(|csr| *csr == csrs[0]));
+    assert!(read_bundle(&provider.config).is_ok());
+    assert!(!dir.path().join("server.key.pending").exists());
+}
+
+#[tokio::test]
+async fn a_pending_renewal_survives_a_restart_and_keeps_its_key_private() {
+    let server = TestServer::start(Issued::Requested);
+    server.replies.lock().unwrap().push(PENDING);
+    let dir = TempDir::new().unwrap();
+    let provider = server.restarted(&dir, 71, 29).await;
+    assert!(provider.refresh().await.unwrap().is_empty());
+    assert!(provider.refresh().await.unwrap().is_empty(), "too early");
+    assert_eq!(server.paths().len(), 1);
+    let pending = dir.path().join("server.key.pending");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&pending).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    let restarted = EstProvider::new(provider.config.clone()).await.unwrap();
+    restarted.bootstrap_enrollment().await.unwrap();
+    assert_eq!(restarted.refresh().await.unwrap().len(), 1);
+
+    let csrs = server.csrs.lock().unwrap().clone();
+    assert_eq!(csrs[0], csrs[1]);
+    assert!(read_bundle(&restarted.config).is_ok());
+    assert!(!pending.exists());
+}
+
+/// Renewal whose request is pending, with the server ready to be asked again.
+async fn pending_renewal(server: &TestServer, dir: &TempDir, next: &'static str) -> EstProvider {
+    server.replies.lock().unwrap().extend([next, PENDING]);
+    let provider = server.restarted(dir, 71, 29).await;
+    assert!(provider.refresh().await.unwrap().is_empty());
+    *provider.retry_at.lock().await = None;
+    provider
+}
+
+/// Make the pending request older than the limit.
+fn make_old(pending: &Path) {
+    let time = std::time::SystemTime::now() - MAX_PENDING_AGE - Duration::from_secs(60);
+    let file = std::fs::File::options().write(true).open(pending).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+#[tokio::test]
+async fn a_pending_request_is_kept_unless_the_server_refuses_it() {
+    for (reply, old, kept) in [
+        ("503 Busy", false, true),
+        ("403 Forbidden", false, true),
+        ("400 Bad Request", false, false),
+        ("403 Forbidden", true, false),
+        ("404 Not Found", true, false),
+        ("401 Unauthorized", true, true),
+    ] {
+        let server = TestServer::start(Issued::Requested);
+        let dir = TempDir::new().unwrap();
+        let provider = pending_renewal(&server, &dir, reply).await;
+        let pending = dir.path().join("server.key.pending");
+        if old {
+            make_old(&pending);
+        }
+        assert!(provider.refresh().await.is_err());
+        assert_eq!(pending.exists(), kept, "{reply} {old}");
+        assert_eq!(provider.refresh().await.unwrap().len(), 1);
+        let csrs = server.csrs.lock().unwrap().clone();
+        assert_eq!(csrs[1] == csrs[2], kept, "{reply} {old}");
+    }
+}
+
+/// An approval can take longer than the limit.
+#[tokio::test]
+async fn the_age_of_a_pending_request_counts_from_the_last_pending_answer() {
+    let server = TestServer::start(Issued::Requested);
+    server.replies.lock().unwrap().push("503 Busy");
+    let dir = TempDir::new().unwrap();
+    let provider = pending_renewal(&server, &dir, PENDING).await;
+    let pending = dir.path().join("server.key.pending");
+    make_old(&pending);
+    assert!(provider.refresh().await.unwrap().is_empty());
+    *provider.retry_at.lock().await = None;
+    assert!(provider.refresh().await.is_err());
+    assert!(pending.exists());
+}
+
+/// Nothing was sent, so the EST server can still approve the request.
+#[tokio::test]
+async fn a_local_error_keeps_the_pending_request() {
+    let server = TestServer::start(Issued::Requested);
+    let dir = TempDir::new().unwrap();
+    let mut provider = pending_renewal(&server, &dir, PENDING).await;
+    let pending = dir.path().join("server.key.pending");
+    make_old(&pending);
+    provider.config.username = Some("user".to_owned());
+    provider.config.password_file = Some(dir.path().join("absent"));
+    assert!(provider.refresh().await.is_err());
+    assert!(pending.exists());
+}
+
+#[tokio::test]
+async fn a_pending_answer_without_a_usable_time_keeps_the_request() {
+    for reply in [
+        "202 Accepted",
+        "202 Accepted\r\nRetry-After: soon",
+        "202 Accepted\r\nRetry-After: Wed, 21 Oct 2015 07:28:00 GMT",
+    ] {
+        let server = TestServer::start(Issued::Requested);
+        server.replies.lock().unwrap().push(reply);
+        let dir = TempDir::new().unwrap();
+        let provider = server.restarted(&dir, 71, 29).await;
+        assert!(provider.refresh().await.unwrap().is_empty(), "{reply}");
+        assert!(dir.path().join("server.key.pending").exists(), "{reply}");
+    }
+}
+
+#[tokio::test]
+async fn a_very_long_retry_time_is_limited() {
+    let server = TestServer::start(Issued::Requested);
+    let reply = "202 Accepted\r\nRetry-After: 315360000";
+    server.replies.lock().unwrap().push(reply);
+    let dir = TempDir::new().unwrap();
+    let provider = server.restarted(&dir, 71, 29).await;
+    assert!(provider.refresh().await.unwrap().is_empty());
+    let retry_at = provider.retry_at.lock().await.unwrap();
+    assert!(retry_at <= Instant::now() + MAX_POLL_PAUSE);
+}
+
+#[tokio::test]
+async fn the_start_removes_key_copies_that_a_crash_left_behind() {
+    let server = TestServer::start(Issued::Requested);
+    let dir = TempDir::new().unwrap();
+    let provider = pending_renewal(&server, &dir, PENDING).await;
+    let pending = dir.path().join("server.key.pending");
+    let staged = dir.path().join("server.key.pending.new");
+    let copy = std::fs::read(&pending).unwrap();
+    std::fs::write(&staged, &copy).unwrap();
+    let restarted = EstProvider::new(provider.config.clone()).await.unwrap();
+    restarted.bootstrap_enrollment().await.unwrap();
+    assert!(!staged.exists());
+    assert!(pending.exists(), "its key is not in use yet");
+
+    // As if the server had stopped between storing the pair and removing the request.
+    server.replies.lock().unwrap().clear();
+    assert_eq!(restarted.refresh().await.unwrap().len(), 1);
+    std::fs::write(&pending, &copy).unwrap();
+    let restarted = EstProvider::new(provider.config.clone()).await.unwrap();
+    restarted.bootstrap_enrollment().await.unwrap();
+    assert!(!pending.exists());
+}
+
+#[tokio::test]
+async fn an_empty_password_file_is_refused() {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(file.path(), " \n").unwrap();
+    let config = EstConfig {
+        password_file: Some(file.path().to_owned()),
+        ..EstConfig::default()
+    };
+    assert!(read_password(&config).await.is_err());
+}
+
+/// The client certificate can be the one that EST renews.
+#[tokio::test]
+async fn the_client_identity_is_read_for_each_request() {
+    let server = TestServer::start(Issued::Requested);
+    let dir = TempDir::new().unwrap();
+    let mut provider = server.restarted(&dir, 71, 29).await;
+    let path = dir.path().join("client.pem");
+    provider.config.client_cert_path = Some(path.clone());
+    provider.config.client_key_path = Some(provider.config.key_path.clone());
+    assert!(provider.refresh().await.is_err(), "no client certificate");
+    assert!(server.paths().is_empty());
+    std::fs::copy(&provider.config.cert_path, &path).unwrap();
+    assert_eq!(provider.refresh().await.unwrap().len(), 1);
 }

@@ -47,6 +47,10 @@ use zeroize::{Zeroize, Zeroizing};
 const KEY_MODE: u32 = 0o600;
 const CERT_MODE: u32 = 0o644;
 
+/// Longest wait for another process: 50 times 100 ms. An exchange takes milliseconds.
+const LOCK_ATTEMPTS: u32 = 50;
+const LOCK_PAUSE: Duration = Duration::from_millis(100);
+
 /// Certificate bundle from EST enrollment.
 #[derive(Clone)]
 pub struct CertificateBundle {
@@ -142,8 +146,9 @@ impl CertificateBundle {
             cert != key && cert != ca && key != ca,
             "certificate, key and CA need different files"
         );
+        let _lock = lock(&key)?;
         // A `.new` file can be the only match for a file that is already in place.
-        recover(&cert, &key)?;
+        recover_locked(&cert, &key)?;
         stage(&key, &self.key_pem, KEY_MODE)?;
         stage(&cert, &self.cert_pem, CERT_MODE)?;
         if let Some(chain) = &self.ca_chain {
@@ -254,7 +259,8 @@ pub(super) async fn check_writable(cert_path: &Path, key_path: &Path, ca: &Path)
         ca.to_path_buf(),
     );
     tokio::task::spawn_blocking(move || {
-        recover(&cert, &key)?;
+        let _lock = lock(&key)?;
+        recover_locked(&cert, &key)?;
         [cert, key, ca].iter().try_for_each(|path| {
             stage(path, b"", KEY_MODE)?;
             remove_if_present(&staged_path(path))
@@ -266,9 +272,17 @@ pub(super) async fn check_writable(cert_path: &Path, key_path: &Path, ca: &Path)
 
 fn recover(cert: &Path, key: &Path) -> Result<()> {
     let (staged_cert, staged_key) = (staged_path(cert), staged_path(key));
-    if !staged_cert.try_exists()? && !staged_key.try_exists()? {
+    let staged_request = staged_path(&pending_path(key));
+    if !staged_cert.try_exists()? && !staged_key.try_exists()? && !staged_request.try_exists()? {
         return Ok(());
     }
+    let _lock = lock(key)?;
+    recover_locked(cert, key)
+}
+
+/// Like [`recover`], for a caller that holds the lock.
+fn recover_locked(cert: &Path, key: &Path) -> Result<()> {
+    let (staged_cert, staged_key) = (staged_path(cert), staged_path(key));
     if !files_match(cert, key) {
         if files_match(&staged_cert, key) {
             warn!(cert_path = ?cert, "completing an interrupted certificate replacement");
@@ -279,6 +293,7 @@ fn recover(cert: &Path, key: &Path) -> Result<()> {
             publish(cert)?;
         }
     }
+    remove_if_present(&staged_path(&pending_path(key)))?;
     remove_if_present(&staged_key)?;
     remove_if_present(&staged_cert)
 }
@@ -291,9 +306,96 @@ fn files_match(cert: &Path, key: &Path) -> bool {
 }
 
 fn staged_path(path: &Path) -> PathBuf {
+    with_suffix(path, ".new")
+}
+
+fn pending_path(key: &Path) -> PathBuf {
+    with_suffix(key, ".pending")
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(".new");
+    name.push(suffix);
     name.into()
+}
+
+/// Keep other server processes away from the files until the result is dropped.
+///
+/// The lock is on a file of its own next to the key, because the others are replaced.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-12 | Cryptographic Key Management | Two processes cannot mix their certificate and key |
+fn lock(key: &Path) -> Result<fs::File> {
+    let path = with_suffix(key, ".lock");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, KEY_MODE);
+    let file = options
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    for _ in 0..LOCK_ATTEMPTS {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) => std::thread::sleep(LOCK_PAUSE),
+            // For example NFS without a lock service. An expired certificate is worse.
+            Err(fs::TryLockError::Error(error)) => {
+                warn!(path = ?path, error = %error,
+                      "the file system has no locks; use the files in one process only");
+                return Ok(file);
+            }
+        }
+    }
+    anyhow::bail!("another process holds {}", path.display())
+}
+
+/// Read the certificate and key, not in the middle of a replacement if possible.
+pub(super) async fn read_pair(cert: &Path, key: &Path) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>)> {
+    let (cert, key) = (cert.to_path_buf(), key.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        // A read-only directory has no lock file, and nothing is replaced there.
+        let _lock = lock(&key).ok();
+        let cert_pem = fs::read(&cert).context("failed to read existing certificate")?;
+        let key_pem = fs::read(&key)
+            .map(Zeroizing::new)
+            .context("failed to read existing private key")?;
+        Ok((cert_pem, key_pem))
+    })
+    .await
+    .context("certificate file task failed")?
+}
+
+/// Read the request that the EST server has not decided yet, and its age.
+pub(super) async fn read_pending(key: &Path) -> Option<(Zeroizing<Vec<u8>>, Duration)> {
+    let path = pending_path(key);
+    let content = tokio::fs::read(&path).await.map(Zeroizing::new).ok()?;
+    let modified = tokio::fs::metadata(&path).await.ok()?.modified().ok()?;
+    // A time in the future counts as new.
+    Some((content, modified.elapsed().unwrap_or_default()))
+}
+
+/// Keep a request with its key until the EST server has decided, or remove it.
+pub(super) async fn store_pending(key: &Path, content: Option<Zeroizing<Vec<u8>>>) -> Result<()> {
+    let key = key.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let path = pending_path(&key);
+        let _lock = lock(&key)?;
+        match content {
+            Some(content) => {
+                stage(&path, &content, KEY_MODE)?;
+                publish(&path)
+            }
+            None => {
+                remove_if_present(&staged_path(&path))?;
+                remove_if_present(&path)
+            }
+        }
+    })
+    .await
+    .context("certificate file task failed")?
 }
 
 fn remove_if_present(path: &Path) -> Result<()> {
@@ -389,6 +491,35 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    fn staged_files(dir: &TempDir) -> usize {
+        let files = fs::read_dir(dir.path()).unwrap();
+        files
+            .filter(|file| {
+                let name = file.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".new")
+            })
+            .count()
+    }
+
+    /// Two servers with the same files must never mix a certificate and a key.
+    #[tokio::test]
+    async fn writers_wait_for_each_other() {
+        let dir = TempDir::new().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let (cert, key, ca) = (path("c.pem"), path("k.pem"), path("ca.pem"));
+        let held = lock(&key).unwrap();
+        let bundle = bundle(1);
+        let write = bundle.write_to_files(&cert, &key, &ca);
+        let release = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!key.exists(), "the lock is still held");
+            drop(held);
+        };
+        let (written, ()) = tokio::join!(write, release);
+        written.unwrap();
+        assert!(files_match(&cert, &key));
+    }
+
     #[test]
     fn metadata_comes_from_the_certificate() {
         let bundle = bundle(0x3c);
@@ -461,7 +592,7 @@ mod tests {
         assert_eq!(fs::read(&ca).unwrap(), b"ca");
         #[cfg(unix)]
         assert_eq!([mode(&key), mode(&cert), mode(&ca)], [0o600, 0o644, 0o644]);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3, "no leftovers");
+        assert_eq!(staged_files(&dir), 0);
         assert!(bundle.write_to_files(&cert, &cert, &ca).await.is_err());
     }
 
@@ -494,7 +625,7 @@ mod tests {
             recover_files(&cert, &key).await.unwrap();
             assert_eq!(fs::read(&cert).unwrap(), expected.cert_pem);
             assert_eq!(fs::read(&key).unwrap(), *expected.key_pem);
-            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2, "no leftovers");
+            assert_eq!(staged_files(&dir), 0);
         }
         // The key on disk has only a staged certificate: a retry must not lose it.
         fs::write(&cert, &old.cert_pem).unwrap();

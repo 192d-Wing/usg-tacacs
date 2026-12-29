@@ -95,7 +95,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use tracing_subscriber::fmt::time::UtcTime;
@@ -383,16 +383,30 @@ async fn setup_est_provider(
     let est_config_opt = build_est_config(args).map_err(anyhow::Error::msg)?;
 
     if let Some(est_config) = est_config_opt {
-        info!(server_url = %est_config.server_url, common_name = %est_config.common_name, "EST zero-touch provisioning enabled");
         let provider = usg_tacacs_secrets::EstProvider::new(est_config.clone())
             .await
             .context("failed to initialize EST provider")?;
+        // Only now: the provider refuses a URL that contains a password.
+        info!(server_url = %est_config.server_url, common_name = %est_config.common_name, "EST zero-touch provisioning enabled");
+        if is_client_ca_file(args, &est_config.ca_cert_path) {
+            warn!(
+                path = ?est_config.ca_cert_path,
+                "EST writes a file with client CAs, so the EST server decides which client certificates are accepted; use different files"
+            );
+        }
 
         perform_est_bootstrap(&provider, &est_config).await?;
         Ok((Some(Arc::new(provider)), Some(est_config)))
     } else {
         Ok((None, None))
     }
+}
+
+/// Whether a listener accepts client certificates from the CAs in this file.
+fn is_client_ca_file(args: &Args, path: &PathBuf) -> bool {
+    args.client_ca.as_ref() == Some(path)
+        || args.api_client_ca.as_ref() == Some(path)
+        || args.tls_trust_root.contains(path)
 }
 
 /// Load the certificates from disk or enroll, with timeout handling.
@@ -603,26 +617,37 @@ fn setup_est_cert_reload(
         let mut change_rx = (**est_prov).subscribe();
 
         handles.push(tokio::spawn(async move {
-            while let Ok(change) = change_rx.recv().await {
-                if matches!(
-                    change,
-                    usg_tacacs_secrets::SecretChange::TlsCertificates { .. }
-                ) {
-                    info!("EST certificate renewed, triggering reload");
-                    let request = CertificateReloadRequest::FromFiles {
-                        cert_path: est_cert_path.clone(),
-                        key_path: est_key_path.clone(),
-                        client_ca_path: est_ca_path.clone(),
-                        extra_trust_roots: est_trust_roots.clone(),
-                    };
-                    if let Err(err) = reload_tx.send(request).await {
-                        warn!(error = %err, "failed to send certificate reload request");
-                    }
+            while wait_for_certificate_change(&mut change_rx).await {
+                info!("EST certificate renewed, triggering reload");
+                let request = CertificateReloadRequest::FromFiles {
+                    cert_path: est_cert_path.clone(),
+                    key_path: est_key_path.clone(),
+                    client_ca_path: est_ca_path.clone(),
+                    extra_trust_roots: est_trust_roots.clone(),
+                };
+                if let Err(err) = reload_tx.send(request).await {
+                    warn!(error = %err, "failed to send certificate reload request");
                 }
             }
         }));
     }
     Ok(())
+}
+
+/// Wait for a new certificate. Returns false when there will be no more.
+///
+/// After missed messages, one of them can have been a new certificate.
+async fn wait_for_certificate_change(
+    changes: &mut broadcast::Receiver<usg_tacacs_secrets::SecretChange>,
+) -> bool {
+    loop {
+        match changes.recv().await {
+            Ok(usg_tacacs_secrets::SecretChange::TlsCertificates { .. })
+            | Err(broadcast::error::RecvError::Lagged(_)) => return true,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Closed) => return false,
+        }
+    }
 }
 
 /// Setup legacy TACACS+ listener if configured.
@@ -1788,6 +1813,46 @@ mod tests {
 
         args.est_server_ca_file = Some(path("missing.pem").into());
         assert!(setup_est_provider(&args).await.is_err());
+    }
+
+    /// Missed messages must not end the reload of certificates.
+    #[tokio::test]
+    async fn missed_changes_count_as_a_certificate_change() {
+        use usg_tacacs_secrets::SecretChange;
+        let (tx, mut rx) = broadcast::channel(1);
+        for _ in 0..3 {
+            tx.send(SecretChange::SharedSecret(vec![])).unwrap();
+        }
+        assert!(wait_for_certificate_change(&mut rx).await);
+        drop(tx);
+        assert!(!wait_for_certificate_change(&mut rx).await);
+
+        let (tx, mut rx) = broadcast::channel(2);
+        tx.send(SecretChange::SharedSecret(vec![])).unwrap();
+        let certificate = SecretChange::TlsCertificates {
+            cert_pem: vec![],
+            key_pem: vec![].into(),
+            ca_chain: None,
+        };
+        tx.send(certificate).unwrap();
+        assert!(wait_for_certificate_change(&mut rx).await);
+        drop(tx);
+        assert!(!wait_for_certificate_change(&mut rx).await);
+    }
+
+    #[test]
+    fn client_ca_files_of_all_listeners_are_recognized() {
+        let args = config::Args::try_parse_from([
+            "usg-tacacs",
+            "--client-ca=/device",
+            "--api-client-ca=/api",
+            "--tls-trust-root=/root",
+        ])
+        .unwrap();
+        for path in ["/device", "/api", "/root"] {
+            assert!(is_client_ca_file(&args, &path.into()), "{path}");
+        }
+        assert!(!is_client_ca_file(&args, &"/est".into()));
     }
 
     #[test]

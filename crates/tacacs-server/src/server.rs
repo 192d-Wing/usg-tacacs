@@ -4907,53 +4907,75 @@ fn update_certificate_metrics(cert_path: &PathBuf) {
     }
 }
 
+/// Pause before a failed certificate reload is tried again.
+const CERTIFICATE_RELOAD_RETRY: Duration = Duration::from_secs(60);
+
+/// Reload the TLS certificates on request, and try again until it succeeds.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-17 | PKI Certificates | A failed reload does not keep the old certificate until it expires |
 pub async fn watch_certificate_changes(
-    mut reload_rx: tokio::sync::mpsc::Receiver<CertificateReloadRequest>,
+    reload_rx: tokio::sync::mpsc::Receiver<CertificateReloadRequest>,
     tls_acceptor: Arc<RwLock<TlsAcceptor>>,
 ) {
     info!("certificate reload watcher started");
+    reload_certificates(reload_rx, tls_acceptor, CERTIFICATE_RELOAD_RETRY).await;
+    info!("certificate reload watcher stopped");
+}
 
-    while let Some(request) = reload_rx.recv().await {
-        match request {
-            CertificateReloadRequest::FromFiles {
-                cert_path,
-                key_path,
-                client_ca_path,
-                extra_trust_roots,
-            } => {
-                match build_tls_config(&cert_path, &key_path, &client_ca_path, &extra_trust_roots) {
-                    Ok(new_config) => {
-                        *tls_acceptor.write().await = TlsAcceptor::from(Arc::new(new_config));
-                        crate::metrics::metrics()
-                            .certificate_renewal_total
-                            .with_label_values(&["success", "reload"])
-                            .inc();
+async fn reload_certificates(
+    mut reload_rx: tokio::sync::mpsc::Receiver<CertificateReloadRequest>,
+    tls_acceptor: Arc<RwLock<TlsAcceptor>>,
+    retry: Duration,
+) {
+    let mut failed = None;
+    loop {
+        let request = tokio::select! {
+            request = reload_rx.recv() => request,
+            () = tokio::time::sleep(retry), if failed.is_some() => failed.take(),
+        };
+        let Some(request) = request else { break };
+        // A newer request replaces a failed one, because both read the same files.
+        failed = (!reload_certificate(&request, &tls_acceptor).await).then_some(request);
+    }
+}
 
-                        // Update certificate expiration metrics
-                        update_certificate_metrics(&cert_path);
-
-                        info!(
-                            cert_path = ?cert_path,
-                            "TLS certificates reloaded successfully"
-                        );
-                    }
-                    Err(err) => {
-                        crate::metrics::metrics()
-                            .certificate_renewal_total
-                            .with_label_values(&["failure", "reload"])
-                            .inc();
-                        warn!(
-                            error = %err,
-                            cert_path = ?cert_path,
-                            "failed to reload TLS certificates"
-                        );
-                    }
-                }
-            }
+/// Load the certificates of the request. Returns whether they are in use now.
+async fn reload_certificate(
+    request: &CertificateReloadRequest,
+    tls_acceptor: &RwLock<TlsAcceptor>,
+) -> bool {
+    let CertificateReloadRequest::FromFiles {
+        cert_path,
+        key_path,
+        client_ca_path,
+        extra_trust_roots,
+    } = request;
+    let config = build_tls_config(cert_path, key_path, client_ca_path, extra_trust_roots);
+    let result = if config.is_ok() { "success" } else { "failure" };
+    crate::metrics::metrics()
+        .certificate_renewal_total
+        .with_label_values(&[result, "reload"])
+        .inc();
+    match config {
+        Ok(config) => {
+            *tls_acceptor.write().await = TlsAcceptor::from(Arc::new(config));
+            update_certificate_metrics(cert_path);
+            info!(cert_path = ?cert_path, "TLS certificates reloaded successfully");
+            true
+        }
+        Err(err) => {
+            warn!(
+                error = %format!("{err:#}"),
+                cert_path = ?cert_path,
+                "failed to reload TLS certificates; trying again"
+            );
+            false
         }
     }
-
-    info!("certificate reload watcher stopped");
 }
 
 /// Update policy metrics after successful reload.
@@ -5936,5 +5958,59 @@ mod certificate_admission_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod certificate_reload_tests {
+    use super::*;
+
+    /// Certificate and key of a self-signed certificate in PEM.
+    fn pair() -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["tacacs-01".to_owned()]).unwrap();
+        (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+    }
+
+    /// Without the retry, the listener serves the old certificate until it expires.
+    #[tokio::test]
+    async fn a_failed_reload_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let (cert, key) = pair();
+        std::fs::write(path("c.pem"), &cert).unwrap();
+        std::fs::write(path("ca.pem"), &cert).unwrap();
+        std::fs::write(path("k.pem"), &key).unwrap();
+        let old = build_tls_config(&path("c.pem"), &path("k.pem"), &path("ca.pem"), &[]).unwrap();
+        let old = Arc::new(old);
+        let acceptor = Arc::new(RwLock::new(TlsAcceptor::from(old.clone())));
+        let (cert, key) = pair();
+        std::fs::write(path("k.pem"), &key).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let retry = Duration::from_millis(20);
+        let watcher = tokio::spawn(reload_certificates(rx, acceptor.clone(), retry));
+
+        tx.send(CertificateReloadRequest::FromFiles {
+            cert_path: path("c.pem"),
+            key_path: path("k.pem"),
+            client_ca_path: path("ca.pem"),
+            extra_trust_roots: vec![],
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(Arc::ptr_eq(acceptor.read().await.config(), &old));
+
+        std::fs::write(path("c.pem"), &cert).unwrap();
+        let reloaded = async {
+            while Arc::ptr_eq(acceptor.read().await.config(), &old) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), reloaded)
+            .await
+            .unwrap();
+        drop(tx);
+        watcher.await.unwrap();
     }
 }

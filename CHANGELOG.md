@@ -29,13 +29,29 @@ does not use this option.
   and not mount points. The key file gets mode 0600, and the other two get 0644.
 - The certificate file now also contains the intermediate certificates.
 - The server refuses a certificate and key on disk that do not belong together.
+- A new certificate request contains the common name as subject alternative name if it
+  is a DNS name or an IP address. A renewal repeats the subject and the alternative
+  names of the current certificate. After a change of `--est-common-name`, the server
+  enrolls again.
+- The server no longer starts when `--est-server-url` contains a user name or password.
+  Use `--est-username` and `--est-password-file`.
+- The server logs a warning when enrollment writes the file of `--client-ca`,
+  `--tls-trust-root` or `--api-client-ca`.
 
 ### Fixed
 
 - EST certificates are now renewed after a restart of the server, and at the
   configured part of their lifetime. `--est-ca-label` is no longer ignored.
 - An interrupted renewal no longer leaves a certificate and key that do not belong
-  together: the next start completes or discards it.
+  together: the next start completes or discards it. A lock keeps two processes from
+  writing the files at the same time.
+- A certificate that needs manual approval by the EST server is now collected. The
+  server repeats the same request, also after a restart, and keeps it with its key in a
+  file with mode 0600 until then.
+- The client certificate and the password file for the EST server are now read for each
+  request, so they can be renewed while the server runs.
+- The TLS listener now tries again every minute when it cannot load a renewed
+  certificate.
 
 ### Security
 
@@ -45,6 +61,7 @@ does not use this option.
 - The EST provider no longer keeps the private key in memory and erases its own
   copies after use. The TLS listener still holds the key while it runs. Debug output
   leaves the key out, and each write sets mode 0600 on the key file.
+- Debug output of `usg-tacacs-secrets` no longer contains secret values.
 
 ## [0.84.0] - 2026-12-28
 
