@@ -22,9 +22,13 @@ complete only when an automated test exercises the stated failure mode.
 | Idempotency | same key with different request | 409 response | PostgreSQL idempotency test |
 | Reconciliation | missing or escaping secret reference | resource remains inactive | reconciler fail-closed tests |
 | Reconciliation | duplicate identity | conflicting API NAD remains inactive | reconciler conflict tests |
+| Reconciliation | certificate of an inactive API NAD is also in an allowlist | TLS connection refused | `jit_e2e_allowlisted_tls_nad_is_refused_while_its_record_is_in_conflict` |
+| Reconciliation | API NAD claims the certificate of a YAML NAD | YAML NAD stays active and managed | `jit_e2e_yaml_tls_nad_stays_managed_when_an_api_nad_claims_its_certificate` |
 | Audit | event state, metadata, hash, or HMAC changed | verification identifies first failure | v1/v2 audit tamper tests |
 | Audit | audit update or delete attempted | database trigger rejects mutation | PostgreSQL append-only test |
 | HA | operation is read or completed by another replica | same durable operation returned | PostgreSQL replica-handoff test |
+| Availability | client stops during the handshake or sends no request | connection closed after 10 or 30 seconds, slot free again | `management_listener_limits_handshake_time_and_connections`, `management_connection_that_sends_nothing_is_closed_and_frees_its_slot` |
+| Availability | client does not read the response | connection closed, slot free again | `management_response_that_is_not_read_has_a_time_limit` |
 | Availability | policy replacement fails validation | prior policy remains active | policy reload tests |
 
 ## Remaining environment-level gates

@@ -81,6 +81,7 @@ use crate::config::{
 use crate::http::{ServerState, serve_http};
 use crate::icam::{IcamConfig, icam_build_client};
 use crate::metrics::metrics;
+use crate::nad_reconciler::NadSecret;
 use crate::server::{
     AuthContext, CertificateReloadRequest, ConnLimiter, ConnectionConfig, PolicyReloadRequest,
     TlsIdentityConfig, init_audit_hmac, normalize_ip, serve_legacy, serve_tls, tls_acceptor,
@@ -94,20 +95,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 use tracing_subscriber::fmt::time::UtcTime;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use usg_tacacs_config::{
-    NadAuthentication, RuleEffect as DeclarativeRuleEffect, ServerConfiguration,
+    NadAuthentication, RuleEffect as DeclarativeRuleEffect, ServerConfiguration, ServerRole,
 };
 use usg_tacacs_policy::PolicyEngine;
 use usg_tacacs_proto::MIN_SECRET_LEN;
 use usg_tacacs_secrets::SecretsProvider;
 
-type LegacyNadSecrets = Arc<std::collections::HashMap<std::net::IpAddr, Arc<Vec<u8>>>>;
+type LegacyNadSecrets = Arc<std::collections::HashMap<std::net::IpAddr, Arc<NadSecret>>>;
 type JitLegacyNads =
     Arc<std::collections::HashMap<std::net::IpAddr, crate::jit_lease::NadIdentity>>;
 
@@ -118,7 +119,7 @@ type JitLegacyNads =
 /// Shared application state passed between initialization phases.
 struct AppState {
     shared_policy: Arc<RwLock<PolicyEngine>>,
-    shared_secret: Option<Arc<Vec<u8>>>,
+    shared_secret: Option<Arc<NadSecret>>,
     credentials: Arc<StaticCreds>,
     ldap_config: Option<Arc<LdapConfig>>,
     icam_config: Option<Arc<IcamConfig>>,
@@ -370,6 +371,9 @@ fn setup_session_registry(args: &Args) -> Arc<SessionRegistry> {
 }
 
 /// NIST IA-5/SC-17: Setup EST provider for zero-touch certificate provisioning.
+///
+/// `run_server` starts the renewal loop after the TLS listener has subscribed to
+/// changes. Before that, a renewal would not reach the listener.
 async fn setup_est_provider(
     args: &Args,
 ) -> Result<(
@@ -379,46 +383,50 @@ async fn setup_est_provider(
     let est_config_opt = build_est_config(args).map_err(anyhow::Error::msg)?;
 
     if let Some(est_config) = est_config_opt {
-        info!(server_url = %est_config.server_url, common_name = %est_config.common_name, "EST zero-touch provisioning enabled");
-        let mut provider = usg_tacacs_secrets::EstProvider::new(est_config.clone())
+        let provider = usg_tacacs_secrets::EstProvider::new(est_config.clone())
             .await
             .context("failed to initialize EST provider")?;
-
-        if !est_config.cert_path.exists() || !est_config.key_path.exists() {
-            perform_est_bootstrap(&mut provider, &est_config).await?;
-        } else {
-            info!(cert_path = ?est_config.cert_path, "EST certificates found, loading existing");
+        // Only now: the provider refuses a URL that contains a password.
+        info!(server_url = %est_config.server_url, common_name = %est_config.common_name, "EST zero-touch provisioning enabled");
+        if is_client_ca_file(args, &est_config.ca_cert_path) {
+            warn!(
+                path = ?est_config.ca_cert_path,
+                "EST writes a file with client CAs, so the EST server decides which client certificates are accepted; use different files"
+            );
         }
 
-        provider
-            .start_renewal_loop()
-            .context("failed to start EST renewal loop")?;
-        info!("EST certificate renewal loop started");
+        perform_est_bootstrap(&provider, &est_config).await?;
         Ok((Some(Arc::new(provider)), Some(est_config)))
     } else {
         Ok((None, None))
     }
 }
 
-/// Perform EST bootstrap enrollment with timeout handling.
+/// Whether a listener accepts client certificates from the CAs in this file.
+fn is_client_ca_file(args: &Args, path: &PathBuf) -> bool {
+    args.client_ca.as_ref() == Some(path)
+        || args.api_client_ca.as_ref() == Some(path)
+        || args.tls_trust_root.contains(path)
+}
+
+/// Load the certificates from disk or enroll, with timeout handling.
 async fn perform_est_bootstrap(
-    provider: &mut usg_tacacs_secrets::EstProvider,
+    provider: &usg_tacacs_secrets::EstProvider,
     est_config: &usg_tacacs_secrets::EstConfig,
 ) -> Result<()> {
-    info!("EST certificates not found, performing bootstrap enrollment");
     let bootstrap_timeout = Duration::from_secs(est_config.bootstrap_timeout_secs);
     let enroll_result =
         tokio::time::timeout(bootstrap_timeout, provider.bootstrap_enrollment()).await;
 
     match enroll_result {
         Ok(Ok(bundle)) => {
-            info!(serial = %bundle.serial_number, expires_at = bundle.expires_at, "EST bootstrap enrollment successful");
+            info!(serial = %bundle.serial_number, expires_at = bundle.expires_at, "EST certificate ready");
             Ok(())
         }
         Ok(Err(e)) => {
-            error!(error = %e, "EST bootstrap enrollment failed");
+            error!(error = %format!("{e:#}"), "EST bootstrap enrollment failed");
             if est_config.initial_enrollment_required {
-                bail!("EST enrollment required but failed: {}", e);
+                bail!("EST enrollment required but failed: {e:#}");
             }
             warn!("EST enrollment failed, continuing in degraded mode");
             Ok(())
@@ -474,7 +482,7 @@ async fn setup_tls_listener(
         None => return Ok(()),
     };
 
-    log_tls_warnings(addr, &state.shared_secret);
+    log_tls_warnings(addr);
 
     let (cert, key) = resolve_tls_certificates(args, &state.est_config)?;
     let ca = args
@@ -516,7 +524,7 @@ async fn setup_tls_listener(
 }
 
 /// Log TLS-related warnings about port and encryption.
-fn log_tls_warnings(addr: std::net::SocketAddr, shared_secret: &Option<Arc<Vec<u8>>>) {
+fn log_tls_warnings(addr: std::net::SocketAddr) {
     const RFC9887_TLS_PORT: u16 = 300;
     if addr.port() != RFC9887_TLS_PORT {
         warn!(
@@ -526,11 +534,8 @@ fn log_tls_warnings(addr: std::net::SocketAddr, shared_secret: &Option<Arc<Vec<u
         );
     }
     info!(
-        "TLS mode: MD5 obfuscation applied for defense-in-depth (RFC 9887 permits TLS-only encryption)"
+        "TLS mode: TACACS+ bodies are protected by TLS only; packets without TAC_PLUS_UNENCRYPTED_FLAG are refused (RFC 9887 section 4)"
     );
-    if shared_secret.as_ref().map(|s| s.len()).unwrap_or(0) < MIN_SECRET_LEN {
-        warn!("TLS mode: shared secret missing/short; UNENCRYPTED packets will be accepted");
-    }
 }
 
 /// Resolve TLS certificate paths from EST or manual configuration.
@@ -555,6 +560,15 @@ fn resolve_tls_certificates<'a>(
 }
 
 /// Build TLS authentication and connection contexts.
+///
+/// The allowlists hold configured names only. Names from the NAD registry must not
+/// be copied into them: such a copy would outlive the NAD.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | A registry NAD is known by the current snapshot only |
 fn build_tls_contexts(
     args: &Args,
     state: &AppState,
@@ -573,20 +587,14 @@ fn build_tls_contexts(
         device_flow: state.device_flow_config.clone(),
         username_limiter: state.username_limiter.clone(),
         ip_limiter: state.ip_limiter.clone(),
-        audit_hmac_key: state.audit_hmac_key.clone(),
         jit_lease_store: state.jit_lease_store.clone(),
         jit_managed_nads: state.jit_managed_nads.clone(),
-        runtime_nads: state.runtime_nads.clone(),
         jit_nad_identity: None,
     };
     let conn_cfg = build_connection_config(args, state.conn_limiter.clone());
-    let mut allowed_san = args.tls_allowed_client_san.clone();
-    if let Some(registry) = &state.runtime_nads {
-        allowed_san.extend(registry.snapshot().tls_identities.keys().cloned());
-    }
     let tls_identity = TlsIdentityConfig {
         allowed_cn: args.tls_allowed_client_cn.clone(),
-        allowed_san,
+        allowed_san: args.tls_allowed_client_san.clone(),
         runtime_nads: state.runtime_nads.clone(),
     };
     let tls_registry = state.session_registry.clone();
@@ -609,21 +617,16 @@ fn setup_est_cert_reload(
         let mut change_rx = (**est_prov).subscribe();
 
         handles.push(tokio::spawn(async move {
-            while let Ok(change) = change_rx.recv().await {
-                if matches!(
-                    change,
-                    usg_tacacs_secrets::SecretChange::TlsCertificates { .. }
-                ) {
-                    info!("EST certificate renewed, triggering reload");
-                    let request = CertificateReloadRequest::FromFiles {
-                        cert_path: est_cert_path.clone(),
-                        key_path: est_key_path.clone(),
-                        client_ca_path: est_ca_path.clone(),
-                        extra_trust_roots: est_trust_roots.clone(),
-                    };
-                    if let Err(err) = reload_tx.send(request).await {
-                        warn!(error = %err, "failed to send certificate reload request");
-                    }
+            while wait_for_certificate_change(&mut change_rx).await {
+                info!("EST certificate renewed, triggering reload");
+                let request = CertificateReloadRequest::FromFiles {
+                    cert_path: est_cert_path.clone(),
+                    key_path: est_key_path.clone(),
+                    client_ca_path: est_ca_path.clone(),
+                    extra_trust_roots: est_trust_roots.clone(),
+                };
+                if let Err(err) = reload_tx.send(request).await {
+                    warn!(error = %err, "failed to send certificate reload request");
                 }
             }
         }));
@@ -631,7 +634,29 @@ fn setup_est_cert_reload(
     Ok(())
 }
 
+/// Wait for a new certificate. Returns false when there will be no more.
+///
+/// After missed messages, one of them can have been a new certificate.
+async fn wait_for_certificate_change(
+    changes: &mut broadcast::Receiver<usg_tacacs_secrets::SecretChange>,
+) -> bool {
+    loop {
+        match changes.recv().await {
+            Ok(usg_tacacs_secrets::SecretChange::TlsCertificates { .. })
+            | Err(broadcast::error::RecvError::Lagged(_)) => return true,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Closed) => return false,
+        }
+    }
+}
+
 /// Setup legacy TACACS+ listener if configured.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | Does not start if no source could ever have a secret |
 fn setup_legacy_listener(
     args: &Args,
     state: &AppState,
@@ -646,10 +671,13 @@ fn setup_legacy_listener(
     let default_ok = state
         .shared_secret
         .as_deref()
-        .map(|s| s.len() >= MIN_SECRET_LEN)
+        .map(|s| s.as_slice().len() >= MIN_SECRET_LEN)
         .unwrap_or(false);
     let any_nad = !nad_secrets.is_empty();
-    if !default_ok && !any_nad {
+    if !any_nad && state.runtime_nads.is_some() {
+        // The registry can activate a NAD later. Until then it refuses every source.
+        warn!("no legacy NAD is active; the legacy listener refuses every source for now");
+    } else if !default_ok && !any_nad {
         bail!(
             "legacy TACACS+ requires a shared secret of at least {} bytes or per-NAD secrets",
             MIN_SECRET_LEN
@@ -665,10 +693,8 @@ fn setup_legacy_listener(
         device_flow: state.device_flow_config.clone(),
         username_limiter: state.username_limiter.clone(),
         ip_limiter: state.ip_limiter.clone(),
-        audit_hmac_key: state.audit_hmac_key.clone(),
         jit_lease_store: state.jit_lease_store.clone(),
         jit_managed_nads: state.jit_managed_nads.clone(),
-        runtime_nads: state.runtime_nads.clone(),
         jit_nad_identity: None,
     };
     let conn_cfg = build_connection_config(args, state.conn_limiter.clone());
@@ -758,6 +784,8 @@ fn setup_management_api(
     let jit_lease_store = state.jit_lease_store.clone();
     let nad_store = state.nad_store.clone();
     let runtime_nads = state.runtime_nads.clone();
+    // Own counts: TACACS+ connections must not use up the management limit.
+    let conn_limiter = ConnLimiter::new(args.max_connections_per_ip);
 
     handles.push(tokio::spawn(async move {
         if let Err(err) = crate::api::serve_api(
@@ -773,6 +801,7 @@ fn setup_management_api(
             jit_lease_store,
             nad_store,
             runtime_nads,
+            conn_limiter,
         )
         .await
         {
@@ -1199,7 +1228,9 @@ async fn build_app_state(
     let (username_limiter, ip_limiter) = setup_request_limiters(args);
     let (est_provider, est_config) = setup_est_provider(args).await?;
     let nad_store = setup_nad_store(&jit_lease_store, &audit_hmac_key).await?;
-    let runtime_nads = setup_runtime_nads(nad_store.clone(), declarative_config.as_deref()).await?;
+    let yaml = declarative_config.as_deref();
+    let runtime_nads =
+        setup_runtime_nads(&nad_store, yaml, &legacy_nad_secrets, &jit_legacy_nads).await?;
 
     let policy_engine = build_initial_policy(args, &policy_path, declarative_config.as_deref())?;
     Ok(AppState {
@@ -1207,7 +1238,7 @@ async fn build_app_state(
         shared_secret: args
             .secret
             .as_ref()
-            .map(|s| Arc::new(s.clone().into_bytes())),
+            .map(|s| Arc::new(s.clone().into_bytes().into())),
         credentials: Arc::new(credentials_map(args).map_err(anyhow::Error::msg)?),
         ldap_config,
         icam_config,
@@ -1230,9 +1261,18 @@ async fn build_app_state(
     })
 }
 
+/// Build the NAD registry from the database and from the YAML or command-line NADs.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | One registry decides on NADs from every source |
 async fn setup_runtime_nads(
-    store: Option<Arc<crate::nad_store::NadStore>>,
+    store: &Option<Arc<crate::nad_store::NadStore>>,
     declarative: Option<&ServerConfiguration>,
+    legacy_secrets: &LegacyNadSecrets,
+    legacy_identities: &JitLegacyNads,
 ) -> Result<Option<Arc<crate::nad_reconciler::RuntimeNadRegistry>>> {
     let Some(store) = store else {
         return Ok(None);
@@ -1241,8 +1281,9 @@ async fn setup_runtime_nads(
         .map(|config| config.spec.nads.clone())
         .unwrap_or_default();
     let registry = crate::nad_reconciler::RuntimeNadRegistry::initialize(
-        store,
+        store.clone(),
         yaml_nads,
+        cli_nads(declarative.is_some(), legacy_secrets, legacy_identities),
         PathBuf::from("/run/secrets/nads"),
     )
     .await
@@ -1258,6 +1299,34 @@ async fn setup_runtime_nads(
         active, "initial NAD reconciliation complete"
     );
     Ok(Some(Arc::new(registry)))
+}
+
+/// Legacy NADs that only the command line or the environment configures.
+///
+/// With YAML there are none: the secrets were then read from the YAML NADs, which
+/// the reconciler reads itself.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | Keeps the secret and the JIT identity of an address together |
+fn cli_nads(
+    declarative: bool,
+    secrets: &LegacyNadSecrets,
+    identities: &JitLegacyNads,
+) -> Vec<crate::nad_reconciler::CliNad> {
+    if declarative {
+        return Vec::new();
+    }
+    secrets
+        .iter()
+        .map(|(address, secret)| crate::nad_reconciler::CliNad {
+            source_address: *address,
+            secret: secret.clone(),
+            identity: identities.get(address).cloned(),
+        })
+        .collect()
 }
 
 fn setup_nad_reconciliation_watcher(state: &AppState, handles: &mut Vec<JoinHandle<()>>) {
@@ -1358,7 +1427,10 @@ fn build_jit_legacy_config(
     let legacy_nad_secrets: LegacyNadSecrets = Arc::new(
         legacy_nad_secret_entries
             .iter()
-            .map(|(ip, secret)| (normalize_ip(*ip), Arc::new(secret.clone().into_bytes())))
+            .map(|(ip, secret)| {
+                let secret = NadSecret::from(secret.clone().into_bytes());
+                (normalize_ip(*ip), Arc::new(secret))
+            })
             .collect(),
     );
     let jit_legacy_nads = resolve_jit_legacy_nads(
@@ -1407,7 +1479,7 @@ fn resolve_jit_managed_nads(
 fn resolve_jit_legacy_nads(
     enabled: bool,
     managed_nads: &std::collections::HashSet<String>,
-    legacy_nad_secrets: &std::collections::HashMap<std::net::IpAddr, Arc<Vec<u8>>>,
+    legacy_nad_secrets: &std::collections::HashMap<std::net::IpAddr, Arc<NadSecret>>,
     declarative: Option<&ServerConfiguration>,
 ) -> Result<JitLegacyNads> {
     let raw = declarative.map(|config| {
@@ -1420,6 +1492,13 @@ fn resolve_jit_legacy_nads(
             .collect::<Vec<_>>()
             .join(",")
     });
+    if declarative.is_some() && !enabled {
+        bail!("a YAML configuration requires the JIT lease store; set spec.jit");
+    }
+    // YAML without a legacy NAD is a valid inventory; an empty variable is a mistake.
+    if raw.as_deref() == Some("") {
+        return Ok(Arc::default());
+    }
     let raw = raw.or_else(|| std::env::var("JIT_LEGACY_NADS").ok());
     let Some(raw) = raw else {
         return Ok(Arc::new(std::collections::HashMap::new()));
@@ -1433,7 +1512,7 @@ fn resolve_jit_legacy_nads(
 fn parse_jit_legacy_nads(
     raw: &str,
     managed_nads: &std::collections::HashSet<String>,
-    legacy_nad_secrets: &std::collections::HashMap<std::net::IpAddr, Arc<Vec<u8>>>,
+    legacy_nad_secrets: &std::collections::HashMap<std::net::IpAddr, Arc<NadSecret>>,
 ) -> Result<std::collections::HashMap<std::net::IpAddr, crate::jit_lease::NadIdentity>> {
     let mut mappings = std::collections::HashMap::new();
     for entry in raw
@@ -1482,8 +1561,9 @@ fn parse_jit_legacy_nads(
 /// Configure the authoritative JIT store from file-backed secrets.
 ///
 /// The feature is disabled unless `JIT_LEASE_STORE_URL` is set. Production
-/// activation is deliberately strict: the API, mTLS material, PostgreSQL password,
-/// and verifier key must all be present or startup fails.
+/// activation is deliberately strict: the PostgreSQL password, the verifier key and,
+/// where [`validate_jit_prerequisites`] requires it, the API with its mTLS material
+/// must all be present or startup fails.
 async fn setup_jit_lease_store(
     args: &Args,
     declarative: Option<&ServerConfiguration>,
@@ -1492,13 +1572,7 @@ async fn setup_jit_lease_store(
     else {
         return Ok(None);
     };
-    if !args.api_enabled
-        || args.api_tls_cert.is_none()
-        || args.api_tls_key.is_none()
-        || args.api_client_ca.is_none()
-    {
-        bail!("JIT lease store requires the mTLS Management API to be fully configured");
-    }
+    validate_jit_prerequisites(args, declarative.map(|config| config.spec.role))?;
     aws_lc_rs::try_fips_mode()
         .map_err(|error| anyhow::anyhow!("AWS-LC FIPS self-test failed: {error}"))?;
     let password = zeroize::Zeroizing::new(
@@ -1523,6 +1597,37 @@ async fn setup_jit_lease_store(
     .map_err(|error| anyhow::anyhow!("initializing JIT lease store: {error}"))?;
     info!("authoritative JIT lease store enabled");
     Ok(Some(Arc::new(store)))
+}
+
+/// Check the options that the JIT lease store depends on or excludes.
+///
+/// The process that issues the leases needs the management API. In a YAML deployment
+/// the legacy and TLS roles only read leases, and their configuration cannot contain
+/// the API. `role` is `None` without YAML.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | CM-6 | Configuration Settings | Refuses to start with incomplete or conflicting options |
+/// | IA-3 | Device Identification | Refuses one secret for all source addresses |
+fn validate_jit_prerequisites(args: &Args, role: Option<ServerRole>) -> Result<()> {
+    let data_plane = matches!(role, Some(ServerRole::Legacy | ServerRole::Tls));
+    let api_complete = args.api_enabled
+        && args.api_tls_cert.is_some()
+        && args.api_tls_key.is_some()
+        && args.api_client_ca.is_some();
+    if !data_plane && !api_complete {
+        bail!("JIT lease store requires the mTLS Management API to be fully configured");
+    }
+    // One secret for every source address cannot tell a managed NAD from another.
+    if args.secret.is_some() {
+        bail!(
+            "the JIT lease store cannot be used with a shared secret (--secret or \
+             TACACS_SECRET); give each legacy NAD its own secret"
+        );
+    }
+    Ok(())
 }
 
 type JitStorePaths = (String, PathBuf, PathBuf, PathBuf);
@@ -1564,6 +1669,10 @@ async fn run_server(args: &Args, state: &AppState, otel_enabled: bool) -> Result
     init_audit_hmac(state.audit_hmac_key.as_ref());
     let mut handles = Vec::new();
     setup_tls_listener(args, state, &mut handles).await?;
+    // Only now: the listener has subscribed to the changes that the loop sends.
+    if let Some(provider) = &state.est_provider {
+        provider.start_renewal_loop();
+    }
     setup_legacy_listener(args, state, &mut handles)?;
 
     let server_state = ServerState::new().with_registry(state.session_registry.clone());
@@ -1650,6 +1759,12 @@ mod tls;
 mod username_limiter;
 
 #[cfg(test)]
+mod startup_tests;
+
+#[cfg(test)]
+mod transport_flag_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1667,6 +1782,88 @@ mod tests {
         );
     }
 
+    /// Without the loaded certificate, the renewal loop would never renew.
+    #[tokio::test]
+    async fn est_setup_loads_the_certificate_from_disk() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).display().to_string();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["tacacs-01".to_owned()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        std::fs::write(path("c.pem"), cert.pem()).unwrap();
+        std::fs::write(path("k.pem"), key.serialize_pem()).unwrap();
+        std::fs::write(path("est-ca.pem"), cert.pem()).unwrap();
+        let mut args = config::Args::try_parse_from([
+            "usg-tacacs",
+            "--est-enabled",
+            "--est-server-url=https://127.0.0.1:9",
+            "--est-common-name=tacacs-01",
+            "--est-initial-enrollment-required",
+            &format!("--est-server-ca-file={}", path("est-ca.pem")),
+            &format!("--est-cert-path={}", path("c.pem")),
+            &format!("--est-key-path={}", path("k.pem")),
+            &format!("--est-ca-cert-path={}", path("ca.pem")),
+        ])
+        .unwrap();
+        let (provider, _) = setup_est_provider(&args).await.unwrap();
+        assert!(provider.unwrap().has_certificate().await);
+
+        args.est_server_ca_file = Some(path("missing.pem").into());
+        assert!(setup_est_provider(&args).await.is_err());
+    }
+
+    /// Missed messages must not end the reload of certificates.
+    #[tokio::test]
+    async fn missed_changes_count_as_a_certificate_change() {
+        use usg_tacacs_secrets::SecretChange;
+        let (tx, mut rx) = broadcast::channel(1);
+        for _ in 0..3 {
+            tx.send(SecretChange::SharedSecret(vec![])).unwrap();
+        }
+        assert!(wait_for_certificate_change(&mut rx).await);
+        drop(tx);
+        assert!(!wait_for_certificate_change(&mut rx).await);
+
+        let (tx, mut rx) = broadcast::channel(2);
+        tx.send(SecretChange::SharedSecret(vec![])).unwrap();
+        let certificate = SecretChange::TlsCertificates {
+            cert_pem: vec![],
+            key_pem: vec![].into(),
+            ca_chain: None,
+        };
+        tx.send(certificate).unwrap();
+        assert!(wait_for_certificate_change(&mut rx).await);
+        drop(tx);
+        assert!(!wait_for_certificate_change(&mut rx).await);
+    }
+
+    #[test]
+    fn client_ca_files_of_all_listeners_are_recognized() {
+        let args = config::Args::try_parse_from([
+            "usg-tacacs",
+            "--client-ca=/device",
+            "--api-client-ca=/api",
+            "--tls-trust-root=/root",
+        ])
+        .unwrap();
+        for path in ["/device", "/api", "/root"] {
+            assert!(is_client_ca_file(&args, &path.into()), "{path}");
+        }
+        assert!(!is_client_ca_file(&args, &"/est".into()));
+    }
+
+    #[test]
+    fn est_renewal_options_have_limits() {
+        let parse = |option: &str| config::Args::try_parse_from(["usg-tacacs", option]);
+        assert!(parse("--est-renewal-threshold-percent=99").is_ok());
+        assert!(parse("--est-renewal-threshold-percent=0").is_err());
+        assert!(parse("--est-renewal-threshold-percent=100").is_err());
+        assert!(parse("--est-renewal-check-interval-secs=0").is_err());
+    }
+
     #[test]
     fn device_flow_disabled_without_icam_returns_none() {
         let args = config::Args::try_parse_from(["usg-tacacs"]).unwrap();
@@ -1677,10 +1874,53 @@ mod tests {
     }
 
     #[test]
+    fn jit_store_excludes_a_shared_secret() {
+        let mut args = config::Args::try_parse_from([
+            "usg-tacacs",
+            "--api-enabled",
+            "--api-tls-cert=/c",
+            "--api-tls-key=/k",
+            "--api-client-ca=/ca",
+        ])
+        .unwrap();
+        args.secret = None;
+        validate_jit_prerequisites(&args, None).unwrap();
+        args.secret = Some("one-secret-for-all-nads".to_owned());
+        let error = validate_jit_prerequisites(&args, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("shared secret"), "{error}");
+        assert!(!error.contains("one-secret"), "{error}");
+    }
+
+    #[test]
+    fn cli_nads_carry_their_identity_and_yaml_excludes_them() {
+        let managed: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+        let other: std::net::IpAddr = "192.0.2.11".parse().unwrap();
+        let secret = Arc::new(NadSecret::from(vec![7_u8; 32]));
+        let secrets = Arc::new(std::collections::HashMap::from([
+            (managed, secret.clone()),
+            (other, secret),
+        ]));
+        let identity = crate::jit_lease::NadIdentity::parse("router-a.example.mil").unwrap();
+        let identities = Arc::new(std::collections::HashMap::from([(
+            managed,
+            identity.clone(),
+        )]));
+        let nads = cli_nads(false, &secrets, &identities);
+        assert_eq!(nads.len(), 2);
+        for nad in nads {
+            let expected = (nad.source_address == managed).then(|| identity.clone());
+            assert_eq!(nad.identity, expected);
+        }
+        assert!(cli_nads(true, &secrets, &identities).is_empty());
+    }
+
+    #[test]
     fn legacy_jit_mapping_requires_managed_identity_and_per_nad_secret() {
         let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
         let managed = std::collections::HashSet::from(["router-a.example.mil".to_owned()]);
-        let secrets = std::collections::HashMap::from([(ip, Arc::new(vec![7_u8; 32]))]);
+        let secrets = std::collections::HashMap::from([(ip, Arc::new(vec![7_u8; 32].into()))]);
 
         let mappings =
             parse_jit_legacy_nads("192.0.2.10=router-a.example.mil", &managed, &secrets).unwrap();
@@ -1697,7 +1937,7 @@ mod tests {
     fn legacy_jit_mapping_rejects_duplicate_normalized_ip() {
         let ip: std::net::IpAddr = "192.0.2.10".parse().unwrap();
         let managed = std::collections::HashSet::from(["router-a.example.mil".to_owned()]);
-        let secrets = std::collections::HashMap::from([(ip, Arc::new(vec![7_u8; 32]))]);
+        let secrets = std::collections::HashMap::from([(ip, Arc::new(vec![7_u8; 32].into()))]);
         let raw = "192.0.2.10=router-a.example.mil,::ffff:192.0.2.10=router-a.example.mil";
 
         assert!(parse_jit_legacy_nads(raw, &managed, &secrets).is_err());
@@ -1713,8 +1953,8 @@ mod tests {
         ]);
         let shared = vec![7_u8; 32];
         let secrets = std::collections::HashMap::from([
-            (first_ip, Arc::new(shared.clone())),
-            (second_ip, Arc::new(shared)),
+            (first_ip, Arc::new(shared.clone().into())),
+            (second_ip, Arc::new(shared.into())),
         ]);
         let raw = "192.0.2.10=router-a.example.mil,192.0.2.11=router-b.example.mil";
 

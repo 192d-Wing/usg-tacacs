@@ -7,6 +7,224 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+These changes concern servers that are started with `--est-enabled`. The Helm chart
+does not use this option.
+
+### Added
+
+- Added `--est-server-ca-file` (`EST_SERVER_CA_FILE`), which limits the CAs that may
+  sign the certificate of the EST server to those in a PEM file. Without it, the
+  server logs a warning and accepts the default trust store as before.
+
+### Changed
+
+- `--est-renewal-threshold-percent` is now the percentage of the whole certificate
+  lifetime that has elapsed when renewal starts. It accepts 1 to 99, and
+  `--est-renewal-check-interval-secs` no longer accepts 0. Check your values: with
+  another one, the server does not start.
+- `--est-ca-label` now selects the CA of the EST server. Remove the option if you set
+  it but use the default CA.
+- The server replaces the certificate, key, and CA files instead of overwriting them,
+  so it must be able to write to their directories. They must be three different files
+  and not mount points. The key file gets mode 0600, and the other two get 0644.
+- The certificate file now also contains the intermediate certificates.
+- The server refuses a certificate and key on disk that do not belong together.
+- A new certificate request contains the common name as subject alternative name if it
+  is a DNS name or an IP address. A renewal repeats the subject and the alternative
+  names of the current certificate. After a change of `--est-common-name`, the server
+  enrolls again.
+- The server no longer starts when `--est-server-url` contains a user name or password.
+  Use `--est-username` and `--est-password-file`.
+- The server logs a warning when enrollment writes the file of `--client-ca`,
+  `--tls-trust-root` or `--api-client-ca`.
+
+### Fixed
+
+- EST certificates are now renewed after a restart of the server, and at the
+  configured part of their lifetime. `--est-ca-label` is no longer ignored.
+- An interrupted renewal no longer leaves a certificate and key that do not belong
+  together: the next start completes or discards it. A lock keeps two processes from
+  writing the files at the same time.
+- A certificate that needs manual approval by the EST server is now collected. The
+  server repeats the same request, also after a restart, and keeps it with its key in a
+  file with mode 0600 until then.
+- The client certificate and the password file for the EST server are now read for each
+  request, so they can be renewed while the server runs.
+- The TLS listener now tries again every minute when it cannot load a renewed
+  certificate.
+
+### Security
+
+- The server now refuses a certificate from the EST server that was issued for
+  another key or that is not valid at that time, and keeps the current certificate.
+  If the certificate becomes valid within two minutes, the server waits for it.
+- The EST provider no longer keeps the private key in memory and erases its own
+  copies after use. The TLS listener still holds the key while it runs. Debug output
+  leaves the key out, and each write sets mode 0600 on the key file.
+- Debug output of `usg-tacacs-secrets` no longer contains secret values.
+
+## [0.84.0] - 2026-12-28
+
+**Upgrade note:** upgrade the TACACS-over-TLS servers and every host that uses
+the `tacacs-openssh` helpers in the same maintenance window. A helper and a TLS
+server from different sides of this change refuse each other, so logins through
+that pair are denied until both are upgraded. While old and new TLS replicas run
+side by side, each helper is refused on some of its connections. Keep a login
+path to these hosts that does not depend on TACACS+, and plan a rollback the
+same way. Legacy TCP/49 and the management API are not affected by the flag
+change. Releases contain no prebuilt helpers; build them with
+`cargo build --locked --release -p usg-tacacs-openssh`.
+
+**Upgrade note for the JIT lease store:** before the upgrade, find out whether
+`--secret` or `TACACS_SECRET` is set together with the JIT lease store. If so,
+give each legacy NAD its own secret, on the device and on the server, and remove
+the shared one in the same maintenance window. After the upgrade, check
+`GET /api/mgmt/v1/nads/reconciliation` for conflicts. The steps are in
+`docs/docs/admin/jit-leases.md`.
+
+### Added
+
+- Added the audit event `packet_refused` with the reason
+  `unencrypted-flag-missing`, which identifies TLS peers that still send
+  packets without the flag. It records the peer, session ID, packet type,
+  sequence number, and reply type.
+- Added `TacacsClient::set_exchange_timeout` to `tacacs-client-tls`, which
+  limits the time of each request and its reply.
+
+### Changed
+
+- **Breaking TLS protocol change:** `TAC_PLUS_UNENCRYPTED_FLAG` is now required
+  in every packet over TLS, as RFC 9887 section 4 specifies. The TLS listener
+  accepts conforming devices, which it refused before, and sets the flag in
+  every reply. It answers a packet without the flag with an ERROR reply of the
+  matching type, does not process it, and closes the connection. The legacy
+  listener still refuses packets that have the flag set.
+- **Breaking TLS client change:** `tacacs-client-tls`, and with it the
+  `tacacs-openssh` helpers, sets the flag in every request and refuses a reply
+  without it. The client also checks the type, session ID, and sequence number
+  of each reply, and closes the connection after any failed exchange. The PAM
+  helper exits with 1 when a reply lacks the flag.
+- **Breaking codec API change:** the packet functions of `tacacs-proto` take a
+  `Transport` (`Legacy { secret }` or `Tls`) in place of an optional secret. A
+  missing flag over TLS is reported as `UnencryptedFlagMissing`, and
+  `apply_body_crypto` returns an error for a header that has the flag set.
+- The `--timeout` option of the `tacacs-openssh` helpers is now enforced. It
+  limits connecting, TLS handshake included, and then each request separately.
+  When it is reached, the PAM helper exits with 2 and `tacacs-authkeys` exits
+  with 1 without printing keys. A value of 0 is refused, whether it comes from
+  the command line, `TACACS_TIMEOUT`, or a configuration file.
+- The `tacacs-openssh` helpers now write warnings and errors to stderr without
+  `--debug`. These messages leave out user names, passwords, and the message
+  text of the server.
+- Updated `sqlx` to 0.9.1 and `utoipa-swagger-ui` to 10.0.2, which also updates
+  the bundled Swagger UI. Building the server now needs Rust 1.94 or later.
+- The AWS-LC FIPS module changes from 3.4.0 (CMVP certificates 5298 and 5314)
+  to 4.1.0 (certificates 5595 and 5596), because the fixed `rustls` versions
+  need `aws-lc-rs` 1.18 or later. Check this against your compliance records.
+- Management API connections now have time limits. A connection closes when no
+  complete request head arrives within 30 seconds, which also ends an idle
+  keep-alive connection. After 120 seconds it takes no further request, and a
+  request that is still running then has 60 seconds to finish. Clients with
+  connection pools must reconnect.
+- With the JIT lease store, the legacy listener now starts when no legacy NAD is
+  active. It logs a warning and refuses every source until reconciliation
+  activates a NAD; no restart is needed. Without the JIT lease store, it still
+  needs a shared secret or per-NAD secrets to start.
+- Updated `usg-est-client` from 1.0.3 to 3.0.0, which now comes from GitHub. This
+  concerns servers that are started with `--est-enabled`. The Helm chart does not
+  use this option.
+  - New private keys, renewals included, are ECDSA P-384 instead of P-256. Check
+    that your CA accepts P-384 before the upgrade. The TLS listener uses this
+    certificate too, so the TLS devices must also accept P-384.
+  - The EST server must support TLS 1.3. Until now, TLS 1.2 was enough.
+  - The server refuses an `--est-server-url` that is not `https`, and follows
+    redirects only within the same origin.
+- TLS connections now prefer key exchange with P-384 over X25519 and P-256, because
+  `rustls` 0.23.49 changed its order. A device that supports P-384 but starts with
+  X25519 needs one more round trip in the handshake.
+- Audit forwarders use `time` instead of the unmaintained `chrono`. JSON event
+  timestamps stay RFC 3339 in UTC but omit trailing zeros in the fraction.
+
+### Removed
+
+- **Breaking configuration change:** removed the server option
+  `--forbid-unencrypted`, which had no effect. A server that is started with it
+  now exits with an error, so remove it from service definitions before
+  upgrading. The configuration schema no longer has `forbid_unencrypted`, and
+  `tacacs-policy-ingest` rejects configuration documents that contain it. The
+  typed YAML configuration and the Helm charts never had this setting.
+
+### Fixed
+
+- Fixed the field order in which `tacacs-client-tls` reads accounting replies.
+  Successful replies were reported as errors.
+- Malformed authentication, authorization, and accounting replies now give an
+  error and close the connection. A malformed authorization reply could
+  previously stop the client with a panic.
+- User names, passwords, arguments, and other request fields that are longer
+  than the protocol allows now give an error before anything is sent. Previous
+  versions of `tacacs-client-tls` sent a malformed request. The PAM helper
+  exits with 1 in this case once it is connected to the server.
+- Fixed the build of `tacacs-proto` without the `legacy-md5` feature.
+- The legacy and TLS roles of a YAML deployment now start with `spec.jit`. Only
+  the management role, and a server without YAML, need the Management API for
+  the JIT lease store.
+- A YAML configuration with `spec.jit` whose NADs all use TLS now starts, in
+  every role.
+- Logins now get a reply when the policy sets `ascii_messages.failure` to an
+  empty string. Before, the server closed the connection without a reply, also
+  after a correct password.
+- Accounting records are now accepted with a `task_id` of any format, as RFC 8907
+  section 8.3 requires. Before, a value that was not a number of at most 32 bits
+  got an ERROR reply and was audited as `acct_rfc_invalid`. The check for a reused
+  `task_id` compares the value as sent.
+- The end-to-end lab in `tests/e2e` builds again, configures its `tac_plus`
+  server, and no longer counts an ERROR reply to accounting or authorization
+  as a pass.
+
+### Security
+
+- Added a fixed limit of 10 seconds for the TLS handshake on the TACACS+ TLS
+  listener. In versions up to 0.83.0, a peer that did not complete the handshake
+  could hold a connection slot.
+- The `tacacs-openssh` helpers now escape control characters and line breaks in
+  log messages and command-line errors.
+- **Breaking configuration change:** the server no longer starts when a shared
+  secret (`--secret` or `TACACS_SECRET`) and the JIT lease store are both
+  configured. Give each legacy NAD its own secret and remove the shared one
+  before upgrading. This applies to every role. With the JIT lease store, a
+  legacy source without its own active secret is always refused: the server
+  closes the connection without a reply, and the device continues with its next
+  server or its local login, depending on its configuration.
+- Legacy NADs from `--legacy-nad-secret`, `--legacy-nad-secrets-file`, and
+  `JIT_LEGACY_NADS` are now part of the active NAD list when the JIT lease store
+  is used without a YAML configuration. They take precedence over API-owned NADs
+  with the same name or address. If an API-owned NAD has the address of such a
+  NAD without a JIT identity, both are refused until the API-owned NAD is
+  deleted or gets another address.
+- The TLS listener now refuses the certificate of an API-owned NAD from the
+  first reconciliation in which the NAD is deleted or in conflict, without a
+  restart. During a conflict this also holds for names in
+  `--tls-allowed-client-cn`, `--tls-allowed-client-san`, or `JIT_MANAGED_NADS`.
+  After the deletion of the NAD an allowlist entry counts again, so remove it
+  when you retire a NAD.
+- The management API listener now has the 10-second limit for the TLS handshake
+  and its own limit of `--max-connections-per-ip` connections per address (50 by
+  default). Clients behind a proxy or load balancer that hides their addresses
+  share one limit.
+- Added a fixed limit of 10 seconds for writing a TACACS+ reply. The connection
+  closes when the limit is reached. The refusal of a packet without
+  `TAC_PLUS_UNENCRYPTED_FLAG` has a shorter limit of 2 seconds.
+- `tacacs-authkeys` now refuses keys that contain control characters or line
+  breaks.
+- Updated dependencies with published advisories, among them `rustls`,
+  `rustls-webpki`, `h2`, `tokio`, `serde_json`, `url`, `rustix` and `zip`, and
+  did the same for the UI backend, whose lockfile matches its manifest again.
+- The new `usg-est-client` removes the versions of `crypto-bigint` and `rsa` with
+  known timing weaknesses (RUSTSEC-2026-0387 and RUSTSEC-2023-0071). Both were
+  used only for EST enrollment. The audit no longer ignores RUSTSEC-2023-0071.
+- PostgreSQL TLS connections now use the aws-lc-rs provider instead of *ring*.
+
 ## [0.83.0] - 2026-08-02
 
 ### Added

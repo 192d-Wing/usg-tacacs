@@ -24,7 +24,7 @@ For a JIT-managed device, use your organization's `jit-ssh` client rather than
 requesting or handling a password:
 
 ```powershell
-jit-ssh john.e.willman3.mil@a-an-001
+jit-ssh alex.q.example1.mil@a-an-001
 ```
 
 If `User` is set by a matching OpenSSH configuration entry, the hostname form
@@ -48,7 +48,7 @@ Authorization policy still governs every command.
 ## Identity rules
 
 - Use the lowercase EID assigned by ICAM, such as
-  `john.e.willman3.mil`.
+  `alex.q.example1.mil`.
 - An explicit `user@host` argument takes precedence when supported by the
   client workflow.
 - Otherwise, `jit-ssh` uses the effective `User` selected by OpenSSH

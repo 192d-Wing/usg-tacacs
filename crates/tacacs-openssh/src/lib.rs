@@ -16,6 +16,7 @@
 //! | AU-12 | Audit and Accountability | Implemented | 2026-01-31 | See functions below |
 //! | AU-2 | Audit and Accountability | Implemented | 2026-01-31 | See functions below |
 //! | AU-3 | Audit and Accountability | Implemented | 2026-01-31 | See functions below |
+//! | AU-9 | Audit and Accountability | Partial | 2026-12-27 | [`init_logging`] |
 //! | CM-5 | Configuration Management | Implemented | 2026-01-31 | See functions below |
 //! | IA-2 | Identification and Authentication | Implemented | 2026-01-31 | See functions below |
 //! | IA-3 | Identification and Authentication | Implemented | 2026-01-31 | See functions below |
@@ -30,7 +31,7 @@
 //! {
 //!   "nist_framework": "NIST SP 800-53 Rev. 5",
 //!   "software_version": "0.77.1",
-//!   "last_validation": "2026-01-31",
+//!   "last_validation": "2026-12-27",
 //!   "control_families": [
 //!     "AC",
 //!     "AU",
@@ -38,7 +39,7 @@
 //!     "IA",
 //!     "SC"
 //!   ],
-//!   "total_controls": 12,
+//!   "total_controls": 13,
 //!   "file_path": "crates/tacacs-openssh/src/lib.rs"
 //! }
 //! ```
@@ -119,7 +120,11 @@ pub mod config;
 
 pub use config::{CommonArgs, Config};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use clap::Parser;
+use std::io::{self, Write};
+
+use tokio::time::timeout;
 use usg_tacacs_client_tls::{
     AcctResult, AuthenResult, AuthorResult, TacacsClient, TlsClientConfig,
 };
@@ -143,7 +148,9 @@ pub async fn authenticate_pap(
         AuthenResult::Pass { .. } => Ok(true),
         AuthenResult::Fail { .. } => Ok(false),
         AuthenResult::Error { server_msg } => {
-            anyhow::bail!("TACACS+ server error: {}", server_msg)
+            // Text from the peer: only for --debug, not for the default log.
+            tracing::debug!(server_msg = %server_msg, "server reported an error");
+            anyhow::bail!("TACACS+ server reported an authentication error")
         }
         _ => Ok(false),
     }
@@ -165,7 +172,8 @@ pub async fn authorize_ssh_session(client: &mut TacacsClient, username: &str) ->
         AuthorResult::PassAdd { .. } | AuthorResult::PassReplace { .. } => Ok(true),
         AuthorResult::Fail { .. } => Ok(false),
         AuthorResult::Error { server_msg, .. } => {
-            anyhow::bail!("TACACS+ authorization error: {}", server_msg)
+            tracing::debug!(server_msg = %server_msg, "server reported an error");
+            anyhow::bail!("TACACS+ server reported an authorization error")
         }
     }
 }
@@ -270,13 +278,88 @@ pub async fn accounting_session_stop(
     }
 }
 
+/// `text` with every control character and line break written as an escape.
+fn escape_controls(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        // U+2028 and U+2029 break lines, but are not in the control category.
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    escaped
+}
+
+/// Stderr for log events. The subscriber writes each event with one call, and only
+/// the line break at its end is kept as it is.
+///
+/// # NIST Controls
+/// - **AU-9 (Protection of Audit Information)**: Logged text cannot forge a line
+struct StderrLines;
+
+impl Write for StderrLines {
+    fn write(&mut self, event: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(event);
+        let line = text.strip_suffix('\n').unwrap_or(&text);
+        let line = format!("{}\n", escape_controls(line));
+        io::stderr().write_all(line.as_bytes())?;
+        Ok(event.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stderr().flush()
+    }
+}
+
+/// Parse the command line, or end the process as [`Parser::parse`] does.
+///
+/// The message of a refused command line repeats the argument or environment value,
+/// so it is written as one line with escapes. `--help` and `--version` are unchanged.
+pub fn parse_args<A: Parser>() -> A {
+    match A::try_parse() {
+        Ok(args) => args,
+        Err(err) if err.use_stderr() => {
+            eprintln!("{}", escape_controls(err.render().to_string().trim_end()));
+            std::process::exit(err.exit_code())
+        }
+        Err(help) => help.exit(),
+    }
+}
+
+/// Log to stderr: warnings and errors, or everything from DEBUG with `debug`.
+///
+/// RFC 9887 §4: a client that refuses a reply SHOULD log it, so this does not
+/// depend on `--debug`. Nothing goes to stdout, which sshd reads as keys.
+///
+/// An error can hold text from the peer, such as the names in its certificate, and
+/// `--debug` adds the user name and the server's messages. `StderrLines` keeps
+/// each event on one line.
+pub fn init_logging(debug: bool) {
+    let level = if debug {
+        tracing::Level::DEBUG
+    } else {
+        tracing::Level::WARN
+    };
+    tracing_subscriber::fmt()
+        .with_writer(|| StderrLines)
+        .with_ansi(false)
+        .with_max_level(level)
+        .init();
+}
+
 /// Create a TACACS+ client from configuration.
+///
+/// `config.timeout_secs` limits the connection set-up, TLS handshake included, and
+/// again each later exchange of the client.
 ///
 /// # NIST Controls
 /// - **SC-8 (Transmission Confidentiality)**: Establishes TLS 1.3 connection
 /// - **SC-23 (Session Authenticity)**: Validates server certificate
 /// - **IA-3 (Device Identification)**: Optional mTLS client authentication
 pub async fn connect(config: &Config) -> Result<TacacsClient> {
+    let limit = config.timeout()?;
     let mut tls_builder = TlsClientConfig::builder().with_server_ca(&config.ca_cert)?;
 
     if let (Some(cert), Some(key)) = (&config.client_cert, &config.client_key) {
@@ -286,7 +369,12 @@ pub async fn connect(config: &Config) -> Result<TacacsClient> {
     let tls_config = tls_builder.build()?;
 
     let addr = format!("{}:{}", config.server, config.port);
-    TacacsClient::connect(&addr, &config.server, tls_config).await
+    let connecting = TacacsClient::connect(&addr, &config.server, tls_config);
+    let mut client = timeout(limit, connecting)
+        .await
+        .context("time limit for connecting reached")??;
+    client.set_exchange_timeout(limit);
+    Ok(client)
 }
 
 #[cfg(test)]
@@ -306,5 +394,13 @@ mod tests {
 
         assert_eq!(config.port, 300);
         assert_eq!(config.timeout_secs, 30);
+    }
+    #[test]
+    fn controls_and_line_breaks_are_escaped() {
+        assert_eq!(
+            escape_controls("a\r\nb\x1b[31m\u{85}\u{2028}\u{2029}\0"),
+            r"a\r\nb\u{1b}[31m\u{85}\u{2028}\u{2029}\u{0}"
+        );
+        assert_eq!(escape_controls("Jörg 'x' \\ ok"), "Jörg 'x' \\ ok");
     }
 }

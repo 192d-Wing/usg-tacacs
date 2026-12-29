@@ -144,7 +144,7 @@ pub struct Args {
     #[arg(long, value_name = "CA_PEM", num_args = 0..)]
     pub tls_trust_root: Vec<PathBuf>,
 
-    /// Shared secret for TACACS+ body obfuscation (required for legacy, recommended otherwise).
+    /// Shared secret for TACACS+ body obfuscation (legacy listener only; not used over TLS).
     ///
     /// **Security Note**: Prefer --secret-file or TACACS_SECRET env var over CLI argument
     /// to avoid exposing secrets in process listings.
@@ -157,10 +157,6 @@ pub struct Args {
     /// Takes precedence over --secret and TACACS_SECRET if specified.
     #[arg(long)]
     pub secret_file: Option<PathBuf>,
-
-    /// Reject UNENCRYPTED TACACS+ packets when a secret is configured, even over TLS.
-    #[arg(long)]
-    pub forbid_unencrypted: bool,
 
     /// Separate PSK for TLS; must not match the TACACS+ obfuscation secret.
     #[arg(long)]
@@ -438,7 +434,7 @@ pub struct Args {
     #[arg(long, default_value_t = false, env = "EST_ENABLED")]
     pub est_enabled: bool,
 
-    /// EST server URL (e.g., https://est.example.com/.well-known/est).
+    /// EST server URL (e.g., https://est.example.com). Only host and port are used.
     #[arg(long, env = "EST_SERVER_URL")]
     pub est_server_url: Option<String>,
 
@@ -465,7 +461,14 @@ pub struct Args {
     #[arg(long, env = "EST_CLIENT_KEY")]
     pub est_client_key_path: Option<PathBuf>,
 
-    /// EST CA label for fetching the EST server's CA certificate.
+    /// PEM file with the CAs that may sign the certificate of the EST server.
+    ///
+    /// When set, no other CA is trusted for EST. Without it, every CA of the default
+    /// trust store is accepted, and the server logs a warning.
+    #[arg(long, env = "EST_SERVER_CA_FILE")]
+    pub est_server_ca_file: Option<PathBuf>,
+
+    /// EST CA label: selects one of several CAs of the EST server.
     #[arg(long, env = "EST_CA_LABEL")]
     pub est_ca_label: Option<String>,
 
@@ -489,13 +492,15 @@ pub struct Args {
     #[arg(long, default_value = "/etc/tacacs/ca.crt", env = "EST_CA_CERT_PATH")]
     pub est_ca_cert_path: PathBuf,
 
-    /// EST certificate renewal threshold as percentage of remaining time (default: 70).
-    /// Renew when <= this percentage of time until expiry remains.
-    #[arg(long, default_value_t = 70, env = "EST_RENEWAL_THRESHOLD")]
+    /// EST certificate renewal threshold as percentage of the certificate lifetime
+    /// (1 to 99). Renew when this percentage of the lifetime has elapsed.
+    #[arg(long, default_value_t = 70, env = "EST_RENEWAL_THRESHOLD",
+          value_parser = clap::value_parser!(u8).range(1..=99))]
     pub est_renewal_threshold_percent: u8,
 
     /// EST certificate renewal check interval in seconds (default: 3600 = 1 hour).
-    #[arg(long, default_value_t = 3600, env = "EST_RENEWAL_CHECK_INTERVAL")]
+    #[arg(long, default_value_t = 3600, env = "EST_RENEWAL_CHECK_INTERVAL",
+          value_parser = clap::value_parser!(u64).range(1..))]
     pub est_renewal_check_interval_secs: u64,
 
     /// EST bootstrap enrollment timeout in seconds (default: 300 = 5 minutes).
@@ -838,14 +843,10 @@ pub fn build_est_config(
         .as_ref()
         .ok_or_else(|| "EST enabled but --est-common-name not provided".to_string())?;
 
-    // Resolve password from file or CLI/env
-    let password = if let Some(ref pwd_file) = args.est_password_file {
-        Some(
-            read_secret_file(pwd_file)
-                .map_err(|e| format!("failed to read EST password file {:?}: {}", pwd_file, e))?,
-        )
-    } else {
-        args.est_password.clone()
+    // The provider reads the file for each request, so that the password can change.
+    let password = match args.est_password_file {
+        Some(_) => None,
+        None => args.est_password.clone(),
     };
 
     let config = usg_tacacs_secrets::EstConfig {
@@ -856,6 +857,7 @@ pub fn build_est_config(
         password_file: args.est_password_file.clone(),
         client_cert_path: args.est_client_cert_path.clone(),
         client_key_path: args.est_client_key_path.clone(),
+        server_ca_path: args.est_server_ca_file.clone(),
         ca_label: args.est_ca_label.clone(),
         common_name: common_name.clone(),
         organization: args.est_organization.clone(),
@@ -1041,6 +1043,14 @@ mod tests {
     use tempfile::NamedTempFile;
 
     // ==================== parse_user_password Tests ====================
+
+    /// The option never had an effect. A start that still uses it must fail
+    /// instead of ignoring it.
+    #[test]
+    fn removed_forbid_unencrypted_is_an_unknown_argument() {
+        let err = Args::try_parse_from(["usg-tacacs-server", "--forbid-unencrypted"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
+    }
 
     #[test]
     fn parse_user_password_valid() {
@@ -1323,7 +1333,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -1395,6 +1404,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -1450,7 +1460,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: vec![
                 ("admin".into(), "secret1".into()),
@@ -1525,6 +1534,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -1581,7 +1591,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: vec![("admin".into(), "secret".into())],
             user_password_file: None,
@@ -1653,6 +1662,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -1709,7 +1719,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: vec![("admin".into(), "secret".into())],
             user_password_file: Some(file.path().to_path_buf()),
@@ -1781,6 +1790,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -1838,7 +1848,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: Some(file.path().to_path_buf()),
@@ -1910,6 +1919,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -1966,7 +1976,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -2038,6 +2047,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -2129,6 +2139,26 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("empty"));
     }
 
+    /// A password from the start would hide a later change of the file.
+    #[test]
+    fn est_password_file_is_left_to_the_provider() {
+        let args = Args::try_parse_from([
+            "usg-tacacs",
+            "--est-enabled",
+            "--est-server-url=https://est.example.com",
+            "--est-common-name=tacacs-01",
+            "--est-password-file=/run/est-password",
+        ]);
+        let mut args = args.unwrap();
+        args.est_password = Some("inline".to_string());
+        let config = build_est_config(&args).unwrap().unwrap();
+        assert_eq!(config.password, None);
+        assert_eq!(config.password_file, Some("/run/est-password".into()));
+        args.est_password_file = None;
+        let config = build_est_config(&args).unwrap().unwrap();
+        assert_eq!(config.password.as_deref(), Some("inline"));
+    }
+
     #[test]
     fn read_secret_file_nonexistent() {
         let result = read_secret_file(&PathBuf::from("/nonexistent/secret/file"));
@@ -2198,7 +2228,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: Some("cli-secret".into()), // Should be ignored
             secret_file: Some(file.path().to_path_buf()),
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -2270,6 +2299,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -2323,7 +2353,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: Some("cli-secret".into()),
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -2395,6 +2424,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -2448,7 +2478,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -2520,6 +2549,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -2578,7 +2608,6 @@ mod tests {
             tls_trust_root: Vec::new(),
             secret: None,
             secret_file: None,
-            forbid_unencrypted: false,
             tls_psk: None,
             user_password: Vec::new(),
             user_password_file: None,
@@ -2650,6 +2679,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,

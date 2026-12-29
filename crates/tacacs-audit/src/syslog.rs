@@ -40,8 +40,8 @@
 use crate::config::{SyslogConfig, SyslogProtocol};
 use crate::event::AuditEvent;
 use anyhow::{Context, Result};
-use chrono::SecondsFormat;
 use std::sync::Arc;
+use time::{OffsetDateTime, UtcOffset};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
@@ -120,7 +120,14 @@ impl SyslogForwarder {
 
         let root_store = Self::build_tls_root_store(self.config.tls_ca_file.as_deref())?;
 
-        let config_builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
+        // A provider that the application has installed comes first.
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        let config_builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("selecting TLS versions")?
+            .with_root_certificates(root_store);
 
         let tls_config = if let (Some(ref cert_file), Some(ref key_file)) =
             (&self.config.tls_client_cert, &self.config.tls_client_key)
@@ -280,7 +287,7 @@ impl SyslogForwarder {
         let version = 1;
 
         // Timestamp (ISO 8601)
-        let timestamp = event.timestamp.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let timestamp = format_timestamp(event.timestamp);
 
         // Hostname
         let hostname = &self.hostname;
@@ -378,6 +385,27 @@ fn sanitize_msg_field(s: &str) -> String {
         .collect()
 }
 
+/// Format an event time as an RFC 5424 UTC timestamp with milliseconds.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | AU-8 | Time Stamps | Sends event timestamps in UTC |
+fn format_timestamp(timestamp: OffsetDateTime) -> String {
+    let utc = timestamp.to_offset(UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
+        utc.year(),
+        u8::from(utc.month()),
+        utc.day(),
+        utc.hour(),
+        utc.minute(),
+        utc.second(),
+        utc.millisecond()
+    )
+}
+
 /// Escape special characters in structured data parameters per RFC 5424.
 fn escape_sd_param(s: &str) -> String {
     s.replace('\\', "\\\\")
@@ -433,6 +461,14 @@ mod tests {
         assert_eq!(
             escape_sd_param("all\\\"\\]special"),
             "all\\\\\\\"\\\\\\]special"
+        );
+    }
+
+    #[test]
+    fn test_format_timestamp_is_utc_with_milliseconds() {
+        assert_eq!(
+            format_timestamp(time::macros::datetime!(2026-01-18 09:03:05.0079 -05:00)),
+            "2026-01-18T14:03:05.007Z"
         );
     }
 

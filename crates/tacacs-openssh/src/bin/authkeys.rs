@@ -75,7 +75,8 @@
 //! # Exit Codes
 //!
 //! - 0: Success (keys printed to stdout, may be empty)
-//! - 1: Error (connection failed, authorization error, etc.)
+//! - 1: Error (connection failed, authorization error, `--timeout` reached, etc.);
+//!   no keys are printed
 //!
 //! # NIST SP 800-53 Security Controls
 //!
@@ -107,7 +108,7 @@ use clap::Parser;
 use std::process::ExitCode;
 use tracing::{debug, error, info};
 use usg_tacacs_client_tls::AuthorResult;
-use usg_tacacs_openssh::connect;
+use usg_tacacs_openssh::{connect, init_logging, parse_args};
 
 /// AuthorizedKeysCommand helper for TACACS+
 #[derive(Parser, Debug)]
@@ -133,15 +134,10 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = Args::parse();
+    let args: Args = parse_args();
 
     // Initialize logging (to stderr so it doesn't interfere with key output)
-    if args.debug {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_max_level(tracing::Level::DEBUG)
-            .init();
-    }
+    init_logging(args.debug);
 
     match run(&args).await {
         Ok(keys) => {
@@ -203,7 +199,9 @@ async fn run(args: &Args) -> Result<Vec<String>> {
             Vec::new()
         }
         AuthorResult::Error { server_msg, .. } => {
-            anyhow::bail!("TACACS+ server error: {}", server_msg);
+            // Text from the peer: only for --debug, not for the default log.
+            debug!(server_msg = %server_msg, "server reported an error");
+            anyhow::bail!("TACACS+ server reported an authorization error");
         }
     };
 
@@ -250,6 +248,11 @@ fn extract_ssh_keys(args: &[String]) -> Vec<String> {
 /// # NIST Controls
 /// - **IA-5(2)**: Input validation for PKI-based authenticators
 fn is_valid_ssh_key(key: &str) -> bool {
+    // sshd reads the output line by line, so a line break would start another entry.
+    // U+2028 and U+2029 are line breaks that `is_control` does not cover.
+    if key.contains(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+        return false;
+    }
     // SSH keys start with key type
     let valid_prefixes = [
         "ssh-rsa",
@@ -266,8 +269,38 @@ fn is_valid_ssh_key(key: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
 mod tests {
+    use super::support::{Behaviour, LIMIT, scripted_server};
     use super::*;
+
+    /// A server that stops answering gives an error within the limits, not keys.
+    #[tokio::test]
+    async fn silent_server_returns_no_keys() {
+        for behaviour in [Behaviour::SilentBeforeTls, Behaviour::SilentAfterTls] {
+            let (config, _server) = scripted_server(behaviour).await;
+            let ca = config.ca_cert.to_str().unwrap();
+            let (port, limit) = (config.port.to_string(), config.timeout_secs.to_string());
+            let args = Args::parse_from([
+                "tacacs-authkeys",
+                "--server",
+                &config.server,
+                "--port",
+                &port,
+                "--ca",
+                ca,
+                "--timeout",
+                &limit,
+                "alice",
+            ]);
+            let keys = tokio::time::timeout(LIMIT, run(&args));
+            let err = keys.await.expect("no time limit").unwrap_err();
+            assert!(format!("{err:#}").contains("time limit"), "{err:#}");
+        }
+    }
 
     #[test]
     fn extract_ssh_keys_from_args() {
@@ -324,6 +357,20 @@ mod tests {
     fn is_valid_ssh_key_sk() {
         assert!(is_valid_ssh_key("sk-ssh-ed25519 AAAA..."));
         assert!(is_valid_ssh_key("sk-ecdsa-sha2-nistp256 AAAA..."));
+    }
+
+    /// One attribute must not add a second line, and so a second key or option, to
+    /// the output that sshd reads.
+    #[test]
+    fn keys_with_control_characters_are_refused() {
+        for text in [
+            "\n", "\r", "\r\n", "\0", "\t", "\x1b[2J", "\x7f", "\u{85}", "\u{2028}",
+        ] {
+            let key = format!("ssh-ed25519 AAAA one{text}ssh-ed25519 BBBB two");
+            assert!(!is_valid_ssh_key(&key), "{key:?}");
+            let args = [format!("ssh-key={key}"), "ssh-key=ssh-rsa CCCC".to_owned()];
+            assert_eq!(extract_ssh_keys(&args), ["ssh-rsa CCCC"]);
+        }
     }
 
     #[test]

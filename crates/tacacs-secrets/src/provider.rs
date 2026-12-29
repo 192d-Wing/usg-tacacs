@@ -16,10 +16,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// A secret value with metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SecretValue {
     /// The secret data.
     pub data: Vec<u8>,
@@ -60,6 +60,23 @@ impl SecretValue {
     }
 }
 
+/// Leaves out the secret and the lease ID.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-5 | Authenticator Management | Keeps secrets out of debug and log output |
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretValue")
+            .field("data", &"[REDACTED]")
+            .field("lease_duration_secs", &self.lease_duration_secs)
+            .field("renewable", &self.renewable)
+            .finish_non_exhaustive()
+    }
+}
+
 /// NIST SC-12: Zeroize secret data when SecretValue is dropped.
 impl Drop for SecretValue {
     fn drop(&mut self) {
@@ -68,7 +85,7 @@ impl Drop for SecretValue {
 }
 
 /// Notification of a secret change.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SecretChange {
     /// The shared secret was updated.
     SharedSecret(Vec<u8>),
@@ -82,9 +99,27 @@ pub enum SecretChange {
     /// TLS certificates were updated.
     TlsCertificates {
         cert_pem: Vec<u8>,
-        key_pem: Vec<u8>,
+        key_pem: Zeroizing<Vec<u8>>,
         ca_chain: Option<Vec<u8>>,
     },
+}
+
+/// Names the change and leaves out its value.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-5 | Authenticator Management | Keeps secrets and keys out of debug and log output |
+impl std::fmt::Debug for SecretChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SharedSecret(_) => f.write_str("SharedSecret([REDACTED])"),
+            Self::LdapBindPassword(_) => f.write_str("LdapBindPassword([REDACTED])"),
+            Self::NadSecret { ip, .. } => write!(f, "NadSecret {{ ip: {ip}, .. }}"),
+            Self::TlsCertificates { .. } => f.write_str("TlsCertificates { .. }"),
+        }
+    }
 }
 
 /// Trait for secrets providers.
@@ -339,6 +374,16 @@ mod tests {
         let secret = provider.get_nad_secret(&ip).await.unwrap();
         assert!(secret.is_some());
         assert_eq!(secret.unwrap().data, b"secret1");
+    }
+
+    #[test]
+    fn debug_output_leaves_out_the_secret() {
+        let mut secret = SecretValue::from_string("hello".to_string());
+        secret.lease_id = Some("lease-1".to_string());
+        let output = format!("{secret:?}");
+        assert!(!output.contains("104"));
+        assert!(!output.contains("hello"));
+        assert!(!output.contains("lease-1"));
     }
 
     #[tokio::test]

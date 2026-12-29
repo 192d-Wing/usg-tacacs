@@ -89,7 +89,10 @@ jobs:
 
   build-release:
     name: Build (Release)
-    runs-on: ubuntu-latest
+    # Optimised builds of aws-lc-fips-sys 0.13.x fail with GCC 14 and later, which
+    # ubuntu-latest now has. ubuntu-24.04 has GCC 13. Return to ubuntu-latest once
+    # aws-lc-fips-sys is 0.14 or later.
+    runs-on: ubuntu-24.04
     if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')
     steps:
       - uses: actions/checkout@v7
@@ -239,12 +242,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo install --quiet cargo-audit
         # Accepted/mitigated advisories documented in audit.toml:
-        #   RUSTSEC-2023-0071 (rsa Marvin) - no upstream fix; EST path disabled
         #   RUSTSEC-2025-0134 (rustls-pemfile unmaintained) - transitive
       # Vulnerabilities fail by default; explicitly fail on unsound advisories.
-      # Yanked-only warnings remain visible without blocking when no compatible
-      # replacement exists (see audit.toml for the spin 0.9.8 constraint).
-      - run: cargo audit --deny unsound --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2025-0134
+      # Yanked-only warnings remain visible without blocking.
+      - run: cargo audit --deny unsound --ignore RUSTSEC-2025-0134
 
   cargo-deny:
     name: Dependency Check
@@ -259,7 +260,10 @@ jobs:
 
   benchmark:
     name: Benchmarks
-    runs-on: ubuntu-latest
+    # Optimised builds of aws-lc-fips-sys 0.13.x fail with GCC 14 and later, which
+    # ubuntu-latest now has. ubuntu-24.04 has GCC 13. Return to ubuntu-latest once
+    # aws-lc-fips-sys is 0.14 or later.
+    runs-on: ubuntu-24.04
     if: github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v7
@@ -285,4 +289,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features --all-targets
-      - run: cargo install --quiet cargo-audit && cargo audit --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2025-0134
+      - run: cargo install --quiet cargo-audit && cargo audit --ignore RUSTSEC-2025-0134

@@ -11,9 +11,8 @@ We actively maintain and provide security updates for the following versions:
 
 | Version | Supported          | Status             |
 | ------- | ------------------ | ------------------ |
-| 0.77.x  | :white_check_mark: | Current (Security) |
-| 0.76.x  | :white_check_mark: | Previous           |
-| < 0.76  | :x:                | End of Life        |
+| 0.84.x  | :white_check_mark: | Current            |
+| < 0.84  | :x:                | Upgrade required   |
 
 **Note**: Version 0.77.0 is a **security release** addressing 13 vulnerabilities and 3 RUSTSEC advisories.
 
@@ -182,10 +181,9 @@ See [SECURITY_CONTROLS.md](SECURITY_CONTROLS.md) for comprehensive NIST control 
 
 **Required for Production**:
 - Enable TLS 1.3 on TCP/300 (`--listen-tls`)
-- Use `--forbid-unencrypted` flag (default: true)
-- Configure client certificate allowlists (CN or SAN)
-- Use strong TACACS+ shared secrets (min 8 chars) for legacy support
-- Enable session limits (`--max-connections-per-ip`)
+- Configure client certificate allowlists (CN or SAN), and remove the entry when a device is retired
+- Give each legacy NAD its own strong secret (min 8 chars). Releases after 0.83.0 do not start with one shared secret and the JIT lease store together
+- Enable session limits (`--max-connections-per-ip`). In releases after 0.83.0 the option also limits the Management API, with separate counts
 
 **Recommended**:
 - Use LDAPS for authentication (not plain LDAP)
@@ -195,12 +193,16 @@ See [SECURITY_CONTROLS.md](SECURITY_CONTROLS.md) for comprehensive NIST control 
 - Enable audit logging with UTC timestamps
 - Use EST (RFC 7030) for automated certificate rotation
 
+The handling of `TAC_PLUS_UNENCRYPTED_FLAG` is not a setting. The TLS listener
+requires the flag and the legacy listener refuses it. Releases after 0.83.0 no
+longer have the `--forbid-unencrypted` option, which never had an effect; the
+server does not start with it. See [TLS and trust](docs/tls.md#upgrading-from-0830-or-earlier).
+
 **Avoid**:
 - Legacy TACACS+ on TCP/49 without TLS (use for backward compatibility only)
 - Plain LDAP authentication (use LDAPS)
 - Reusing TACACS+ shared secrets
 - Empty or weak shared secrets
-- Disabling `--forbid-unencrypted`
 
 ## Security Testing
 
@@ -215,8 +217,8 @@ See [SECURITY_CONTROLS.md](SECURITY_CONTROLS.md) for comprehensive NIST control 
 
 1. **MD5 Usage for TACACS+ Obfuscation**
    - **Status**: Acceptable - RFC 8907 requirement
-   - **Mitigation**: TLS 1.3 mandatory, MD5 only for XOR pad generation
-   - **Context**: Not used for password hashing or authentication
+   - **Mitigation**: Used on the legacy TCP/49 listener only and never over TLS (RFC 9887 section 4). Move NADs to TLS where they support it; otherwise protect TCP/49 with network controls or IPsec
+   - **Context**: Obfuscation gives neither confidentiality nor integrity. MD5 is also part of the CHAP response (RFC 1994). It is not used for password hashing
 
 2. **LDAP Group Enumeration**
    - **Status**: By design - required for authorization
@@ -238,7 +240,6 @@ usg-tacacs-server \
   --client-ca /etc/tacacs/client-ca.crt \
   --tls-allowed-client-san "device01.example.com" \
   --tls-allowed-client-san "device02.example.com" \
-  --forbid-unencrypted \
   --max-connections-per-ip 10 \
   --policy /etc/tacacs/policy.json
 ```
@@ -261,16 +262,68 @@ usg-tacacs-server \
 
 ### EST Certificate Provisioning
 
+The URL must be `https`, and the EST server must support TLS 1.3. New private keys
+are ECDSA P-384, so the CA must accept them, and so must the devices that connect
+to the TLS listener.
+
+Only the host and port of the URL are used. To select one of several CAs of the EST
+server, set `--est-ca-label`.
+
+Set `--est-server-ca-file` to a PEM file with the CAs that may sign the certificate
+of the EST server. No other CA is then trusted for EST. Without this option, every
+CA of the default trust store is accepted, and the server logs a warning.
+
+`--est-renewal-threshold-percent` is the percentage of the certificate lifetime that
+has elapsed when renewal starts. With the default of 70, a certificate that is valid
+for 100 days is renewed from day 70 on. The server also checks this after a restart,
+for the certificate that it finds on disk.
+
+The server replaces the certificate, key and CA files by renaming new files over them,
+so it must be able to write to their directories, and the files must not be mount
+points themselves. A key file that the server writes has mode 0600; for a key that it
+finds with wider permissions, it logs a warning. Intermediate certificates that the EST
+server supplies are stored after the server certificate. A file with `.lock` added to
+the name of the key file keeps two server processes from writing at the same time.
+
+A new request contains the common name, also as subject alternative name if it is a DNS
+name or an IP address, and the organization. A renewal repeats the subject and the
+alternative names of the current certificate. If `--est-common-name` has changed, the
+server enrolls again.
+
+If the EST server waits for a manual approval, the server keeps the request with its
+private key in a file with `.pending` added to the name of the key file (mode 0600). It
+sends the same request again after the time that the EST server gives, but at least once
+a day. A restarted server asks at once. At the first enrollment, the server waits up to
+`--est-bootstrap-timeout-secs`.
+
+The server drops the pending request when the EST server refuses it. HTTP status 403,
+404, 408, 429 and 5xx can be temporary, so they end the request only when the last
+"pending" answer is more than 7 days old. To send a new request earlier, delete the `.pending` file.
+
+The client certificate, its key and the password file for the EST server are read for
+each request. `--est-server-url` must not contain a user name or password.
+
+Do not use the file of `--est-ca-cert-path` also for `--client-ca`, `--tls-trust-root`
+or `--api-client-ca`: the EST server would then decide which client certificates are
+accepted. The server logs a warning.
+
+If the TLS listener cannot load a renewed certificate, it tries again every minute and
+uses the old one until then.
+
+A certificate that does not belong to the private key is refused, whether it comes
+from the EST server or from disk.
+
 ```bash
 usg-tacacs-server \
   --listen-tls 0.0.0.0:300 \
   --client-ca /etc/tacacs/client-ca.crt \
   --est-enabled \
-  --est-server-url https://est.example.com/.well-known/est \
+  --est-server-url https://est.example.com \
+  --est-server-ca-file /etc/tacacs/est-server-ca.crt \
   --est-username bootstrap \
   --est-password-file /etc/tacacs/est-password \
   --est-common-name tacacs-01.internal \
-  --est-renewal-threshold 70 \
+  --est-renewal-threshold-percent 70 \
   --policy /etc/tacacs/policy.json
 ```
 

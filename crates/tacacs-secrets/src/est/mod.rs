@@ -50,129 +50,74 @@
 //! - **CM-3 (Configuration Change Control)**: Automated certificate provisioning
 //!   with audit trail via structured logging.
 
+mod bundle;
+mod request;
+#[cfg(test)]
+mod tests;
+
+pub use bundle::CertificateBundle;
+use bundle::Lifetime;
+use request::Request;
+
 use crate::config::EstConfig;
 use crate::provider::{SecretChange, SecretValue, SecretsProvider};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::fs;
 use tokio::sync::{RwLock, broadcast, oneshot};
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
-use usg_est_client::csr::CsrBuilder;
-use usg_est_client::{EnrollmentResponse, EstClient, EstClientConfig};
-use x509_cert::der::Encode;
+use usg_est_client::{EnrollmentResultV2, EstClient, EstClientConfig, EstError};
+use x509_cert::Certificate;
+use x509_cert::der::{Decode, Encode};
+use x509_cert::ext::pkix::{AuthorityKeyIdentifier, SubjectKeyIdentifier};
+use zeroize::Zeroizing;
 
-/// Certificate bundle from EST enrollment.
-#[derive(Debug, Clone)]
-pub struct CertificateBundle {
-    /// Certificate PEM data.
-    pub cert_pem: Vec<u8>,
-    /// Private key PEM data.
-    pub key_pem: Vec<u8>,
-    /// CA certificate chain PEM data (optional).
-    pub ca_chain: Option<Vec<u8>>,
-    /// Certificate serial number (for logging).
-    pub serial_number: String,
-    /// Certificate expiration timestamp (Unix seconds).
-    pub expires_at: u64,
+/// Most CA certificates that the file with the CAs of the EST server may hold.
+const MAX_SERVER_CAS: usize = 64;
+
+/// Most intermediate certificates that are added to an issued certificate.
+const MAX_INTERMEDIATES: usize = 8;
+
+/// Longest wait for the start of a new certificate, when the clock of the CA is ahead.
+const MAX_CLOCK_DIFFERENCE: Duration = Duration::from_secs(120);
+
+/// Most requests that the start of the server sends while an enrollment is pending.
+const MAX_POLLS: u32 = 300;
+
+/// Shortest pause between two requests, whatever the EST server says.
+const MIN_POLL_PAUSE: Duration = Duration::from_secs(1);
+
+/// Longest pause between two requests, whatever the EST server says.
+const MAX_POLL_PAUSE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Pause when the EST server gives no usable time.
+const DEFAULT_POLL_PAUSE: Duration = Duration::from_secs(60);
+
+/// Time after the last 202 answer from which an error ends a request. Without a limit,
+/// a request that the server has rejected or lost would be repeated for ever.
+const MAX_PENDING_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// What to ask the EST server for.
+enum Operation {
+    Enroll,
+    /// Renew this certificate.
+    Renew(Box<Certificate>),
 }
 
-impl CertificateBundle {
-    /// Write the certificate bundle to files with proper permissions.
-    pub async fn write_to_files(
-        &self,
-        cert_path: &Path,
-        key_path: &Path,
-        ca_path: &Path,
-    ) -> Result<()> {
-        // Write certificate
-        fs::write(cert_path, &self.cert_pem)
-            .await
-            .context("failed to write certificate file")?;
-        info!(path = ?cert_path, "wrote certificate to file");
-
-        // Write private key with restrictive permissions (0600) atomically
-        // to avoid TOCTOU race where key is briefly world-readable.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let key_path_buf = key_path.to_path_buf();
-            let key_data = self.key_pem.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&key_path_buf)
-                    .context("failed to create private key file with 0600 mode")?;
-                std::io::Write::write_all(&mut file, &key_data)
-                    .context("failed to write private key data")?;
-                Ok(())
-            })
-            .await
-            .context("spawn_blocking join error")??;
-        }
-
-        #[cfg(not(unix))]
-        {
-            fs::write(key_path, &self.key_pem)
-                .await
-                .context("failed to write private key file")?;
-        }
-        info!(path = ?key_path, "wrote private key to file with 0600 permissions");
-
-        // Write CA chain if present
-        if let Some(ref ca_chain) = self.ca_chain {
-            fs::write(ca_path, ca_chain)
-                .await
-                .context("failed to write CA certificate file")?;
-            info!(path = ?ca_path, "wrote CA certificate chain to file");
-        }
-
-        Ok(())
-    }
-
-    /// Check if certificate should be renewed based on threshold.
-    ///
-    /// Returns true if the certificate has reached the renewal threshold.
-    /// The threshold_percent represents "renew when this percentage of time remains".
-    /// For example, threshold_percent=30 means "renew when 30% of lifetime remains".
-    pub fn should_renew(&self, threshold_percent: u8) -> bool {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        // Check if certificate is close to expiration
-        if self.expires_at == 0 {
-            // Unknown expiration, don't renew
-            return false;
-        }
-
-        // If already expired, definitely renew
-        if now >= self.expires_at {
-            return true;
-        }
-
-        let time_until_expiry = self.expires_at - now;
-
-        // We need the total lifetime to calculate percentage
-        // Since we don't store not_before, we can't calculate exact lifetime
-        // Instead, we interpret threshold as "renew when X% of time-until-expiry remains"
-        // This means with threshold=30, renew when <= 30% of current time remains
-        //
-        // Actually, let's use a simpler interpretation:
-        // threshold_percent = percentage of TIME REMAINING that triggers renewal
-        // So if cert expires in 1000s and threshold is 70%, renew when <= 700s remain
-        let threshold_seconds = (time_until_expiry * threshold_percent as u64) / 100;
-
-        // Renew if time remaining is less than or equal to threshold
-        time_until_expiry <= threshold_seconds
-    }
+enum Answer {
+    Issued(Box<CertificateBundle>),
+    /// Ask again after this time.
+    Pending(Duration),
+    /// The same request cannot succeed later.
+    Refused(anyhow::Error),
 }
 
 /// EST-based secrets provider.
@@ -180,70 +125,411 @@ impl CertificateBundle {
 /// Manages certificate enrollment and renewal using RFC 7030 EST protocol.
 pub struct EstProvider {
     config: EstConfig,
-    client: Arc<EstClient>,
-    current_bundle: Arc<RwLock<Option<CertificateBundle>>>,
+    /// Lifetime of the certificate in use. The key stays on disk only.
+    current: RwLock<Option<Lifetime>>,
+    /// Held during a request, so that there is only one at a time. The value is the
+    /// earliest time at which the EST server wants to be asked again.
+    retry_at: tokio::sync::Mutex<Option<Instant>>,
     change_tx: broadcast::Sender<SecretChange>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+/// Refuse settings that would stop renewal or change the request path.
+fn validate_config(config: &EstConfig) -> Result<()> {
+    anyhow::ensure!(
+        (1..=99).contains(&config.renewal_threshold_percent),
+        "EST renewal threshold must be from 1 to 99 percent"
+    );
+    anyhow::ensure!(
+        config.renewal_check_interval_secs > 0,
+        "EST renewal check interval must not be 0"
+    );
+    anyhow::ensure!(
+        !config.server_url.contains('@'),
+        "the EST server URL must not contain a user name or password; use the EST user name and password file"
+    );
+    let outputs = [&config.cert_path, &config.key_path, &config.ca_cert_path];
+    anyhow::ensure!(
+        outputs[0] != outputs[1] && outputs[0] != outputs[2] && outputs[1] != outputs[2],
+        "EST certificate, key and CA certificate need different files"
+    );
+    anyhow::ensure!(
+        !config
+            .server_ca_path
+            .as_ref()
+            .is_some_and(|path| outputs.contains(&path)),
+        "the CA file of the EST server must not be a file that enrollment writes"
+    );
+    if let Some(label) = &config.ca_label {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || "-_.~".contains(c);
+        anyhow::ensure!(
+            !matches!(label.as_str(), "" | "." | "..") && label.chars().all(allowed),
+            "EST CA label may contain only letters, digits, '-', '_', '.' and '~'"
+        );
+    }
+    Ok(())
+}
+
+/// Read the password for HTTP Basic authentication.
+async fn read_password(config: &EstConfig) -> Result<Zeroizing<String>> {
+    if let Some(password) = &config.password {
+        return Ok(Zeroizing::new(password.clone()));
+    }
+    let path = config
+        .password_file
+        .as_ref()
+        .context("EST username provided but no password or password_file")?;
+    let content = fs::read_to_string(path)
+        .await
+        .map(Zeroizing::new)
+        .context("failed to read EST password file")?;
+    anyhow::ensure!(!content.trim().is_empty(), "the EST password file is empty");
+    Ok(Zeroizing::new(content.trim().to_owned()))
+}
+
+/// Read the CAs that may sign the certificate of the EST server.
+///
+/// The client takes one certificate per entry, so a file with several is split.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-17 | PKI Certificates | Limits trust to the configured CAs and fails if there are none |
+async fn read_server_cas(path: &Path) -> Result<Vec<Vec<u8>>> {
+    let pem = fs::read(path)
+        .await
+        .with_context(|| format!("failed to read EST server CA file {}", path.display()))?;
+    let mut cas = Vec::new();
+    for der in CertificateDer::pem_slice_iter(&pem).take(MAX_SERVER_CAS.saturating_add(1)) {
+        let der = der.map_err(|_| anyhow::anyhow!("invalid PEM in EST server CA file {path:?}"))?;
+        cas.push(certificate_pem(&der)?.into_bytes());
+    }
+    anyhow::ensure!(
+        !cas.is_empty(),
+        "no certificate in EST server CA file {path:?}"
+    );
+    anyhow::ensure!(
+        cas.len() <= MAX_SERVER_CAS,
+        "more than {MAX_SERVER_CAS} certificates in EST server CA file {path:?}"
+    );
+    Ok(cas)
+}
+
+fn certificate_pem(der: &[u8]) -> Result<String> {
+    pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, der)
+        .map_err(|e| anyhow::anyhow!("failed to encode certificate to PEM: {e}"))
+}
+
+/// Create the client for the EST server from the files as they are now.
+///
+/// There is a new one for each request, because the client certificate and the
+/// password can be renewed while the server runs.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-5 | Authenticator Management | Uses the current client certificate and password |
+async fn build_client(config: &EstConfig) -> Result<EstClient> {
+    let mut client_builder = EstClientConfig::builder().server_url(&config.server_url)?;
+    if let Some(label) = &config.ca_label {
+        client_builder = client_builder.ca_label(label);
+    }
+    if let Some(path) = &config.server_ca_path {
+        client_builder = client_builder.trust_explicit(read_server_cas(path).await?);
+    } else {
+        warn!("no CA file for the EST server; every CA of the default trust store is accepted");
+    }
+    if let Some(username) = &config.username {
+        let password = read_password(config).await?;
+        client_builder = client_builder.http_auth(username, password.as_str());
+    }
+
+    // Configure mTLS client authentication if provided
+    if let (Some(cert_path), Some(key_path)) = (&config.client_cert_path, &config.client_key_path) {
+        let cert_pem = fs::read(cert_path)
+            .await
+            .context("failed to read EST client certificate")?;
+        let key_pem = fs::read(key_path)
+            .await
+            .context("failed to read EST client key")?;
+        client_builder = client_builder.client_identity_pem(cert_pem, key_pem);
+    }
+
+    let est_config = client_builder
+        .build()
+        .map_err(|e| anyhow::anyhow!("failed to build EST client config: {}", e))?;
+    Ok(EstClient::new(est_config).await?)
+}
+
+/// Sort the errors of an enrollment request.
+///
+/// An error stays an error if the EST server can still accept the same request.
+fn classify(error: EstError) -> Result<Answer> {
+    match &error {
+        EstError::ServerError { status, .. }
+            if *status < 500 && !matches!(status, 403 | 404 | 408 | 429) =>
+        {
+            Ok(Answer::Refused(error.into()))
+        }
+        // The client library refuses a 202 answer without a time in the future.
+        EstError::MissingHeader(text) | EstError::CertificateParsing(text)
+            if text.starts_with("Retry-After") =>
+        {
+            Ok(Answer::Pending(DEFAULT_POLL_PAUSE))
+        }
+        _ => Err(error.into()),
+    }
+}
+
+/// Whether the EST server has answered, with an error that is not about the login.
+fn is_server_answer(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<EstError>().is_some_and(|error| {
+        !error.is_retryable() && !matches!(error, EstError::AuthenticationRequired { .. })
+    })
+}
+
+/// Find the intermediate CA that issued a certificate, by name and key identifier.
+///
+/// CAs with a new key can keep their name. If a certificate has no key identifier,
+/// the name alone decides.
+fn issuer_of<'a>(cert: &Certificate, others: &'a [Certificate]) -> Option<&'a Certificate> {
+    let issuer = cert.tbs_certificate().issuer();
+    let wanted = cert
+        .tbs_certificate()
+        .get_extension::<AuthorityKeyIdentifier>()
+        .ok()
+        .flatten()
+        .and_then(|(_, id)| id.key_identifier);
+    let mut by_name = None;
+    for other in others {
+        let tbs = other.tbs_certificate();
+        if tbs.subject() != issuer || tbs.issuer() == issuer {
+            continue;
+        }
+        let key_id = tbs.get_extension::<SubjectKeyIdentifier>().ok().flatten();
+        match (&wanted, key_id) {
+            (Some(wanted), Some((_, id))) if *wanted == id.0 => return Some(other),
+            (Some(_), Some(_)) => {}
+            _ => by_name = by_name.or(Some(other)),
+        }
+    }
+    by_name
+}
+
+/// Order the certificates that lead from the issued one towards the root.
+///
+/// The root itself is left out, because a peer must already have it.
+fn chain_pem(leaf: &Certificate, others: &[Certificate]) -> Result<Vec<u8>> {
+    let mut chain = certificate_pem(&leaf.to_der()?)?;
+    let mut last = leaf;
+    for _ in 0..MAX_INTERMEDIATES {
+        let Some(next) = issuer_of(last, others) else {
+            break;
+        };
+        chain.push_str(&certificate_pem(&next.to_der()?)?);
+        last = next;
+    }
+    Ok(chain.into_bytes())
 }
 
 impl EstProvider {
     /// Create a new EST provider.
     pub async fn new(config: EstConfig) -> Result<Self> {
-        // Build EST client configuration
-        let mut client_builder = EstClientConfig::builder().server_url(&config.server_url)?;
-
-        // Configure HTTP Basic authentication
-        if let Some(ref username) = config.username {
-            let password = if let Some(ref pwd) = config.password {
-                pwd.clone()
-            } else if let Some(ref pwd_file) = config.password_file {
-                fs::read_to_string(pwd_file)
-                    .await
-                    .context("failed to read EST password file")?
-                    .trim()
-                    .to_string()
-            } else {
-                anyhow::bail!("EST username provided but no password or password_file");
-            };
-            client_builder = client_builder.http_auth(username, &password);
+        validate_config(&config)?;
+        // First of all, because the client identity can be the same pair of files.
+        // A pair in place can still be good, so a failure here must not stop the server.
+        if let Err(e) = bundle::recover_files(&config.cert_path, &config.key_path).await {
+            warn!(error = %format!("{e:#}"), "failed to clean up a certificate replacement");
         }
-
-        // Configure mTLS client authentication if provided
-        if let (Some(cert_path), Some(key_path)) =
-            (&config.client_cert_path, &config.client_key_path)
-        {
-            let cert_pem = fs::read(cert_path)
-                .await
-                .context("failed to read EST client certificate")?;
-            let key_pem = fs::read(key_path)
-                .await
-                .context("failed to read EST client key")?;
-            client_builder = client_builder.client_identity_pem(cert_pem, key_pem);
-        }
-
-        let est_config = client_builder
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to build EST client config: {}", e))?;
-        let client = Arc::new(EstClient::new(est_config).await?);
-
+        // Refuse settings that cannot work now, not at the first renewal.
+        build_client(&config).await?;
         let (change_tx, _) = broadcast::channel(16);
 
         Ok(Self {
             config,
-            client,
-            current_bundle: Arc::new(RwLock::new(None)),
+            current: RwLock::new(None),
+            retry_at: tokio::sync::Mutex::new(None),
             change_tx,
-            shutdown_tx: None,
+            shutdown_tx: Mutex::new(None),
         })
     }
 
-    /// Perform initial bootstrap enrollment.
+    /// Load the certificate and key from disk, or enroll if there are none.
     ///
-    /// This method generates a CSR and enrolls with the EST server.
-    /// If certificates already exist on disk, they are loaded instead.
+    /// Renewal needs the loaded certificate, so call this at every start.
+    pub async fn bootstrap_enrollment(&self) -> Result<CertificateBundle> {
+        if self.files_exist().await? {
+            return self.load_existing_certificates().await;
+        }
+
+        info!(cn = %self.config.common_name, "submitting enrollment request to EST server");
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(self.config.bootstrap_timeout_secs))
+            .context("EST bootstrap timeout is too long")?;
+        let mut retry_at = self.retry_at.lock().await;
+        for _ in 0..MAX_POLLS {
+            if let Some(bundle) = self.obtain(Operation::Enroll, &mut retry_at).await? {
+                info!("bootstrap enrollment completed successfully");
+                return Ok(bundle);
+            }
+            let next = retry_at.unwrap_or(deadline);
+            if next >= deadline {
+                break;
+            }
+            tokio::time::sleep_until(next).await;
+        }
+        anyhow::bail!(
+            "EST enrollment is pending; the request is kept and sent again at the next start"
+        )
+    }
+
+    /// Send a request, or the pending one for the same names again.
     ///
-    /// Store bundle to disk and memory.
-    async fn store_bundle(&self, bundle: CertificateBundle) -> Result<()> {
+    /// Returns nothing while the EST server has not decided or must not be asked yet.
+    ///
+    /// # NIST Controls
+    ///
+    /// | Control | Name | Implementation |
+    /// |---------|------|----------------|
+    /// | SC-17 | PKI Certificates | Collects a certificate that needs manual approval |
+    async fn obtain(
+        &self,
+        operation: Operation,
+        retry_at: &mut Option<Instant>,
+    ) -> Result<Option<CertificateBundle>> {
+        if retry_at.is_some_and(|time| time > Instant::now()) {
+            debug!("the EST server does not want to be asked again yet");
+            return Ok(None);
+        }
+        *retry_at = None;
+        self.check_writable().await?;
+        let new = match &operation {
+            Operation::Enroll => Request::enrollment(&self.config)?,
+            Operation::Renew(current) => Request::renewal(&self.config, current)?,
+        };
+        // A local problem ends here, so it cannot touch the pending request.
+        let client = build_client(&self.config).await?;
+        let pending = self.pending_request().await;
+        let pending = pending.filter(|(request, _)| request.has_names_of(&new));
+        let age = pending.as_ref().map(|(_, age)| *age);
+        let request = pending.map_or(new, |(request, _)| request);
+
+        match self.send(&client, &operation, &request).await {
+            Ok(Answer::Issued(bundle)) => {
+                self.store_bundle(&bundle).await?;
+                // The key is in use now. A copy must not stay behind.
+                self.remove_pending().await;
+                Ok(Some(*bundle))
+            }
+            Ok(Answer::Pending(wait)) => {
+                let wait = wait.clamp(MIN_POLL_PAUSE, MAX_POLL_PAUSE);
+                warn!(retry_after_secs = wait.as_secs(), "EST request is pending");
+                *retry_at = Instant::now().checked_add(wait);
+                // Each time, so that the age counts from the last such answer.
+                let content = request.to_pem()?;
+                bundle::store_pending(&self.config.key_path, Some(content)).await?;
+                Ok(None)
+            }
+            Ok(Answer::Refused(error)) => {
+                if age.is_some() {
+                    warn!("the EST server has refused the pending request; the next one is new");
+                    self.remove_pending().await;
+                }
+                Err(error)
+            }
+            Err(error) => {
+                if age.is_some_and(|age| age > MAX_PENDING_AGE) && is_server_answer(&error) {
+                    warn!("the pending EST request is too old; the next one is new");
+                    self.remove_pending().await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn send(
+        &self,
+        client: &EstClient,
+        operation: &Operation,
+        request: &Request,
+    ) -> Result<Answer> {
+        let result = match operation {
+            Operation::Enroll => client.simple_enroll_v2(&request.csr_der).await,
+            Operation::Renew(_) => client.simple_reenroll_v2(&request.csr_der).await,
+        };
+        let (certificate, intermediates) = match result {
+            Ok(EnrollmentResultV2::Issued {
+                certificate,
+                intermediates,
+            }) => (certificate, intermediates),
+            Ok(EnrollmentResultV2::Pending { retry_after }) => {
+                return Ok(Answer::Pending(retry_after));
+            }
+            Err(error) => return classify(error),
+        };
+        let key_pem = request.key_pem.clone();
+        let bundle = self.issued_bundle(client, &certificate, intermediates, key_pem);
+        match bundle.await {
+            Ok(bundle) => Ok(Answer::Issued(Box::new(bundle))),
+            // The CA certificates could not be fetched. The server can issue it again.
+            Err(error) if error.is::<EstError>() => Err(error),
+            Err(error) => Ok(Answer::Refused(error)),
+        }
+    }
+
+    async fn remove_pending(&self) {
+        if let Err(e) = bundle::store_pending(&self.config.key_path, None).await {
+            warn!(error = %format!("{e:#}"), "failed to remove the pending EST request");
+        }
+    }
+
+    /// The stored request that the EST server has not decided yet, and the time since
+    /// it said so.
+    async fn pending_request(&self) -> Option<(Request, Duration)> {
+        let (content, age) = bundle::read_pending(&self.config.key_path).await?;
+        let request = Request::from_pem(&content)
+            .inspect_err(|e| warn!(error = %e, "ignoring an unusable pending EST request"))
+            .ok()?;
+        Some((request, age))
+    }
+
+    /// Renew the certificate on disk, or enroll again if the common name has changed.
+    async fn renewal_operation(&self) -> Result<Operation> {
+        let pem = fs::read(&self.config.cert_path)
+            .await
+            .context("failed to read the certificate to renew")?;
+        let der = CertificateDer::from_pem_slice(&pem)
+            .map_err(|_| anyhow::anyhow!("the certificate to renew is not valid PEM"))?;
+        let current = Certificate::from_der(&der)?;
+        let name = current.tbs_certificate().subject().common_name()?;
+        if name.is_none_or(|name| name.value() == self.config.common_name) {
+            return Ok(Operation::Renew(Box::new(current)));
+        }
+        warn!("the certificate has another common name than configured; enrolling again");
+        Ok(Operation::Enroll)
+    }
+
+    async fn files_exist(&self) -> Result<bool> {
+        Ok(fs::try_exists(&self.config.cert_path).await?
+            && fs::try_exists(&self.config.key_path).await?)
+    }
+
+    async fn check_writable(&self) -> Result<()> {
+        let config = &self.config;
+        bundle::check_writable(&config.cert_path, &config.key_path, &config.ca_cert_path)
+            .await
+            .context("the EST certificate files cannot be replaced")
+    }
+
+    /// Whether a certificate is loaded, which renewal depends on.
+    pub async fn has_certificate(&self) -> bool {
+        self.current.read().await.is_some()
+    }
+
+    /// Write the bundle to disk, then make it the current one.
+    async fn store_bundle(&self, bundle: &CertificateBundle) -> Result<()> {
         bundle
             .write_to_files(
                 &self.config.cert_path,
@@ -251,263 +537,136 @@ impl EstProvider {
                 &self.config.ca_cert_path,
             )
             .await?;
-
-        *self.current_bundle.write().await = Some(bundle);
+        *self.current.write().await = Some(bundle.lifetime());
         Ok(())
-    }
-
-    pub async fn bootstrap_enrollment(&self) -> Result<CertificateBundle> {
-        info!("starting EST bootstrap enrollment");
-
-        if self.config.cert_path.exists() && self.config.key_path.exists() {
-            info!("certificates already exist, loading from disk");
-            return self.load_existing_certificates().await;
-        }
-
-        let mut csr_builder = CsrBuilder::new().common_name(&self.config.common_name);
-        if let Some(ref org) = self.config.organization {
-            csr_builder = csr_builder.organization(org);
-        }
-
-        let (csr_der, key_pair) = csr_builder.build()?;
-
-        info!(cn = %self.config.common_name, "submitting enrollment request to EST server");
-        let response = self.client.simple_enroll(&csr_der).await?;
-
-        let certificate = match response {
-            EnrollmentResponse::Issued { certificate } => {
-                info!("EST enrollment successful");
-                *certificate
-            }
-            EnrollmentResponse::Pending { retry_after } => {
-                anyhow::bail!(
-                    "EST enrollment is pending (retry after {} seconds) - polling not yet implemented",
-                    retry_after
-                );
-            }
-        };
-
-        let cert_der = certificate.to_der()?;
-        let cert_pem =
-            pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, &cert_der)
-                .map_err(|e| anyhow::anyhow!("failed to encode certificate to PEM: {}", e))?;
-
-        let key_pem = key_pair.serialize_pem();
-        let ca_chain = self.fetch_ca_chain().await?;
-
-        let serial = hex::encode(certificate.tbs_certificate.serial_number.as_bytes());
-        let expires = certificate
-            .tbs_certificate
-            .validity
-            .not_after
-            .to_unix_duration()
-            .as_secs();
-
-        let bundle = CertificateBundle {
-            cert_pem: cert_pem.into_bytes(),
-            key_pem: key_pem.into_bytes(),
-            ca_chain,
-            serial_number: serial,
-            expires_at: expires,
-        };
-
-        self.store_bundle(bundle.clone()).await?;
-
-        info!("bootstrap enrollment completed successfully");
-        Ok(bundle)
     }
 
     /// Load existing certificates from disk.
     async fn load_existing_certificates(&self) -> Result<CertificateBundle> {
-        let cert_pem = fs::read(&self.config.cert_path)
-            .await
-            .context("failed to read existing certificate")?;
-        let key_pem = fs::read(&self.config.key_path)
-            .await
-            .context("failed to read existing private key")?;
-        let ca_chain = if self.config.ca_cert_path.exists() {
-            Some(fs::read(&self.config.ca_cert_path).await?)
-        } else {
-            None
-        };
+        let (cert_pem, key_pem) =
+            bundle::read_pair(&self.config.cert_path, &self.config.key_path).await?;
+        bundle::warn_if_key_is_exposed(&self.config.key_path);
+        // Renewal does not need this file, so a problem with it must not stop it.
+        let ca_chain = fs::read(&self.config.ca_cert_path).await.ok();
+        let bundle = CertificateBundle::from_pem(cert_pem, key_pem, ca_chain)
+            .context("certificate and key on disk are not usable")?;
 
-        // Parse certificate to extract serial number and expiration
-        let (serial_number, expires_at) = Self::parse_cert_metadata(&cert_pem)?;
-
-        let bundle = CertificateBundle {
-            cert_pem,
-            key_pem,
-            ca_chain,
-            serial_number,
-            expires_at,
-        };
-
-        *self.current_bundle.write().await = Some(bundle.clone());
+        // A crash after the certificate was stored can leave its request behind.
+        let pending = self.pending_request().await;
+        if pending.is_some_and(|(request, _)| request.key_pem == bundle.key_pem) {
+            self.remove_pending().await;
+        }
+        *self.current.write().await = Some(bundle.lifetime());
         info!(
             serial = %bundle.serial_number,
             expires_at = bundle.expires_at,
             "loaded existing certificates from disk"
         );
-
         Ok(bundle)
     }
 
-    /// Parse certificate metadata (serial number and expiration) from PEM.
-    fn parse_cert_metadata(cert_pem: &[u8]) -> Result<(String, u64)> {
-        use x509_cert::Certificate;
-        use x509_cert::der::Decode;
-
-        // Parse PEM to get DER
-        let pem_str = std::str::from_utf8(cert_pem).context("certificate is not valid UTF-8")?;
-
-        // Find the certificate section
-        let cert_start = pem_str
-            .find("-----BEGIN CERTIFICATE-----")
-            .context("no certificate found in PEM")?;
-        let cert_end = pem_str[cert_start..]
-            .find("-----END CERTIFICATE-----")
-            .context("malformed certificate PEM")?;
-        let cert_section = &pem_str[cert_start..cert_start + cert_end + 25];
-
-        let cert_der = pem_rfc7468::decode_vec(cert_section.as_bytes())
-            .map_err(|e| anyhow::anyhow!("failed to decode certificate PEM: {}", e))?
-            .1;
-
-        // Parse DER to X.509 certificate
-        let cert = Certificate::from_der(&cert_der).context("failed to parse X.509 certificate")?;
-
-        // Extract serial number
-        let serial_hex = hex::encode(cert.tbs_certificate.serial_number.as_bytes());
-
-        // Extract expiration (notAfter)
-        let not_after = cert.tbs_certificate.validity.not_after.to_unix_duration();
-        let expires_at = not_after.as_secs();
-
-        Ok((serial_hex, expires_at))
+    /// Bundle an issued certificate with its key, its intermediates and the CAs.
+    ///
+    /// # NIST Controls
+    ///
+    /// | Control | Name | Implementation |
+    /// |---------|------|----------------|
+    /// | SC-17 | PKI Certificates | Refuses a certificate for another key or one that is not valid now |
+    async fn issued_bundle(
+        &self,
+        client: &EstClient,
+        certificate: &Certificate,
+        intermediates: Vec<Certificate>,
+        key_pem: Zeroizing<Vec<u8>>,
+    ) -> Result<CertificateBundle> {
+        let mut others = intermediates;
+        let mut ca_chain = Vec::new();
+        for ca in client.get_ca_certs().await? {
+            ca_chain.extend_from_slice(certificate_pem(&ca.to_der()?)?.as_bytes());
+            others.push(ca);
+        }
+        let ca_chain = (!ca_chain.is_empty()).then_some(ca_chain);
+        let bundle =
+            CertificateBundle::from_pem(chain_pem(certificate, &others)?, key_pem, ca_chain)
+                .context("EST server issued an unusable certificate")?;
+        let wait = bundle.lifetime().starts_in();
+        if !wait.is_zero() && wait <= MAX_CLOCK_DIFFERENCE {
+            info!(
+                wait_secs = wait.as_secs(),
+                "waiting for the start of the new certificate"
+            );
+            tokio::time::sleep(wait).await;
+        }
+        anyhow::ensure!(
+            bundle.lifetime().is_valid_now(),
+            "EST server issued a certificate that is not valid now; check the clocks"
+        );
+        if bundle.should_renew(self.config.renewal_threshold_percent) {
+            warn!("the issued certificate is already due for renewal; check the renewal threshold");
+        }
+        Ok(bundle)
     }
 
     /// Check certificate expiration and renew if necessary.
-    /// Fetch CA certificate chain from EST server.
-    async fn fetch_ca_chain(&self) -> Result<Option<Vec<u8>>> {
-        let ca_certs = self.client.get_ca_certs().await?;
-        let mut ca_pem = Vec::new();
-        for cert in ca_certs.into_iter() {
-            let der = cert.to_der()?;
-            let pem = pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, &der)
-                .map_err(|e| anyhow::anyhow!("failed to encode CA certificate to PEM: {}", e))?;
-            ca_pem.extend_from_slice(pem.as_bytes());
-        }
-        Ok(if ca_pem.is_empty() {
-            None
-        } else {
-            Some(ca_pem)
-        })
-    }
-
-    /// Update certificate bundle on disk and in memory.
-    async fn update_bundle(&self, new_bundle: CertificateBundle) -> Result<()> {
-        new_bundle
-            .write_to_files(
-                &self.config.cert_path,
-                &self.config.key_path,
-                &self.config.ca_cert_path,
-            )
-            .await?;
-
-        *self.current_bundle.write().await = Some(new_bundle.clone());
-
-        let _ = self.change_tx.send(SecretChange::TlsCertificates {
-            cert_pem: new_bundle.cert_pem.clone(),
-            key_pem: new_bundle.key_pem.clone(),
-            ca_chain: new_bundle.ca_chain.clone(),
-        });
-
-        Ok(())
-    }
-
     async fn check_and_renew(&self) -> Result<Option<CertificateBundle>> {
-        let bundle = self.current_bundle.read().await;
-        let Some(ref current) = *bundle else {
-            debug!("no current certificate bundle, skipping renewal check");
-            return Ok(None);
+        let mut retry_at = self.retry_at.lock().await;
+        let threshold = self.config.renewal_threshold_percent;
+        let loaded = *self.current.read().await;
+        let current = match loaded {
+            Some(lifetime) => lifetime,
+            // The load at the start failed. The files can be usable by now.
+            None if self.files_exist().await? => {
+                self.load_existing_certificates().await?.lifetime()
+            }
+            None => {
+                warn!("no certificate is loaded, so there is nothing to renew");
+                return Ok(None);
+            }
         };
-
-        if !current.should_renew(self.config.renewal_threshold_percent) {
+        let due = current.should_renew(threshold);
+        if !due {
             debug!("certificate not yet at renewal threshold");
             return Ok(None);
         }
 
-        drop(bundle);
-
         info!("certificate has reached renewal threshold, initiating renewal");
+        let operation = self.renewal_operation().await?;
+        let Some(new_bundle) = self.obtain(operation, &mut retry_at).await? else {
+            return Ok(None);
+        };
 
-        let mut csr_builder = CsrBuilder::new().common_name(&self.config.common_name);
-        if let Some(ref org) = self.config.organization {
-            csr_builder = csr_builder.organization(org);
+        let change = SecretChange::TlsCertificates {
+            cert_pem: new_bundle.cert_pem.clone(),
+            key_pem: new_bundle.key_pem.clone(),
+            ca_chain: new_bundle.ca_chain.clone(),
+        };
+        if self.change_tx.send(change).is_err() {
+            debug!("nobody has subscribed to certificate changes");
         }
-        let (csr_der, key_pair) = csr_builder.build()?;
-
-        let response = self.client.simple_reenroll(&csr_der).await?;
-
-        let certificate = match response {
-            EnrollmentResponse::Issued { certificate } => {
-                info!("EST renewal successful");
-                *certificate
-            }
-            EnrollmentResponse::Pending { retry_after } => {
-                warn!(retry_after, "EST renewal is pending - will retry later");
-                return Ok(None);
-            }
-        };
-
-        let cert_der = certificate.to_der()?;
-        let cert_pem =
-            pem_rfc7468::encode_string("CERTIFICATE", pem_rfc7468::LineEnding::LF, &cert_der)
-                .map_err(|e| anyhow::anyhow!("failed to encode certificate to PEM: {}", e))?;
-
-        let key_pem = key_pair.serialize_pem();
-        let ca_chain = self.fetch_ca_chain().await?;
-
-        let serial = hex::encode(certificate.tbs_certificate.serial_number.as_bytes());
-        let expires = certificate
-            .tbs_certificate
-            .validity
-            .not_after
-            .to_unix_duration()
-            .as_secs();
-
-        let new_bundle = CertificateBundle {
-            cert_pem: cert_pem.into_bytes(),
-            key_pem: key_pem.into_bytes(),
-            ca_chain,
-            serial_number: serial,
-            expires_at: expires,
-        };
-
-        self.update_bundle(new_bundle.clone()).await?;
-
-        info!("certificate renewal completed successfully");
+        info!(serial = %new_bundle.serial_number, "certificate renewal completed successfully");
         Ok(Some(new_bundle))
     }
 
     /// Start the background renewal loop.
     ///
-    /// This spawns a tokio task that periodically checks certificate expiration
-    /// and triggers renewal when necessary.
-    pub fn start_renewal_loop(&mut self) -> Result<()> {
+    /// It checks at once and then at each interval. Subscribe to changes first: a
+    /// renewal that nobody listens to does not reach the listener.
+    pub fn start_renewal_loop(self: &Arc<Self>) {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
-        self.shutdown_tx = Some(shutdown_tx);
+        *self
+            .shutdown_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(shutdown_tx);
 
-        let interval_secs = self.config.renewal_check_interval_secs;
-        let self_clone = Arc::new(self.clone_for_loop());
-
+        let provider = Arc::clone(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            let period = Duration::from_secs(provider.config.renewal_check_interval_secs);
+            let mut interval = tokio::time::interval(period);
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        if let Err(e) = self_clone.check_and_renew().await {
-                            error!(error = %e, "certificate renewal check failed");
+                        if let Err(e) = provider.check_and_renew().await {
+                            error!(error = %format!("{e:#}"), "certificate renewal check failed");
                         }
                     }
                     _ = &mut shutdown_rx => {
@@ -517,25 +676,17 @@ impl EstProvider {
                 }
             }
         });
-
         info!("started EST certificate renewal loop");
-        Ok(())
-    }
-
-    /// Create a clone suitable for the renewal loop.
-    fn clone_for_loop(&self) -> Self {
-        Self {
-            config: self.config.clone(),
-            client: self.client.clone(),
-            current_bundle: self.current_bundle.clone(),
-            change_tx: self.change_tx.clone(),
-            shutdown_tx: None,
-        }
     }
 
     /// Shutdown the renewal loop.
-    pub fn shutdown(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
+    pub fn shutdown(&self) {
+        let sender = self
+            .shutdown_tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(tx) = sender {
             let _ = tx.send(());
         }
     }
@@ -582,205 +733,5 @@ impl SecretsProvider for EstProvider {
 
     fn supports_refresh(&self) -> bool {
         true
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_certificate_bundle_should_renew() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        let bundle = CertificateBundle {
-            cert_pem: vec![],
-            key_pem: vec![],
-            ca_chain: None,
-            serial_number: "test".to_string(),
-            expires_at: now + 1000, // Expires in 1000 seconds
-        };
-
-        // Interpretation: threshold_percent means "renew when <= X% of current time-to-expiry remains"
-        // With 1000s until expiry:
-        // - 70% threshold: renew when <= 700s remain. Currently 1000s, so NO
-        // - 30% threshold: renew when <= 300s remain. Currently 1000s, so NO
-        assert!(!bundle.should_renew(70));
-        assert!(!bundle.should_renew(30));
-
-        // Create a bundle that is closer to expiration
-        let soon = CertificateBundle {
-            cert_pem: vec![],
-            key_pem: vec![],
-            ca_chain: None,
-            serial_number: "test2".to_string(),
-            expires_at: now + 50, // Expires in 50 seconds
-        };
-
-        // With 50s until expiry:
-        // - 70% threshold: renew when <= 35s remain. Currently 50s, so NO
-        // - 100% threshold: renew when <= 50s remain. Currently 50s, so YES
-        // - 110% threshold: renew when <= 55s remain. Currently 50s, so YES
-        assert!(!soon.should_renew(70));
-        assert!(soon.should_renew(100));
-        assert!(soon.should_renew(110));
-    }
-
-    #[tokio::test]
-    async fn test_est_config_defaults() {
-        let config = EstConfig::default();
-        assert!(!config.enabled);
-        assert_eq!(config.renewal_threshold_percent, 70);
-        assert_eq!(config.renewal_check_interval_secs, 3600);
-    }
-
-    #[test]
-    fn test_certificate_bundle_should_renew_already_expired() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        // Certificate that expired 100 seconds ago
-        let expired = CertificateBundle {
-            cert_pem: vec![],
-            key_pem: vec![],
-            ca_chain: None,
-            serial_number: "expired".to_string(),
-            expires_at: now - 100,
-        };
-
-        // Should always renew expired certificates regardless of threshold
-        assert!(expired.should_renew(10));
-        assert!(expired.should_renew(50));
-        assert!(expired.should_renew(90));
-    }
-
-    #[test]
-    fn test_certificate_bundle_should_renew_zero_expiration() {
-        // Certificate with unknown expiration (expires_at = 0)
-        let unknown = CertificateBundle {
-            cert_pem: vec![],
-            key_pem: vec![],
-            ca_chain: None,
-            serial_number: "unknown".to_string(),
-            expires_at: 0,
-        };
-
-        // Should NOT renew when expiration is unknown
-        assert!(!unknown.should_renew(10));
-        assert!(!unknown.should_renew(70));
-        assert!(!unknown.should_renew(100));
-    }
-
-    #[test]
-    fn test_certificate_bundle_should_renew_threshold_boundary() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        // Certificate expires in exactly 100 seconds
-        let bundle = CertificateBundle {
-            cert_pem: vec![],
-            key_pem: vec![],
-            ca_chain: None,
-            serial_number: "boundary".to_string(),
-            expires_at: now + 100,
-        };
-
-        // With 100s remaining:
-        // - 70% threshold: renew when <= 70s remain. Currently 100s, so NO
-        // - 100% threshold: renew when <= 100s remain. Currently 100s, so YES
-        // - 101% threshold: renew when <= 101s remain. Currently 100s, so YES
-        assert!(!bundle.should_renew(70));
-        assert!(bundle.should_renew(100));
-        assert!(bundle.should_renew(101));
-    }
-
-    #[tokio::test]
-    async fn test_certificate_bundle_write_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let cert_path = temp_dir.path().join("cert.pem");
-        let key_path = temp_dir.path().join("key.pem");
-        let ca_path = temp_dir.path().join("ca.pem");
-
-        let bundle = CertificateBundle {
-            cert_pem: b"fake cert".to_vec(),
-            key_pem: b"fake key".to_vec(),
-            ca_chain: Some(b"fake ca".to_vec()),
-            serial_number: "test".to_string(),
-            expires_at: 1234567890,
-        };
-
-        bundle
-            .write_to_files(&cert_path, &key_path, &ca_path)
-            .await
-            .unwrap();
-
-        // Verify files exist
-        assert!(cert_path.exists());
-        assert!(key_path.exists());
-        assert!(ca_path.exists());
-
-        // Verify key file has restricted permissions (0o600)
-        let key_metadata = std::fs::metadata(&key_path).unwrap();
-        let permissions = key_metadata.permissions();
-        assert_eq!(
-            permissions.mode() & 0o777,
-            0o600,
-            "private key should have 0o600 permissions"
-        );
-
-        // Verify cert file has readable permissions (0o644)
-        let cert_metadata = std::fs::metadata(&cert_path).unwrap();
-        let permissions = cert_metadata.permissions();
-        assert_eq!(
-            permissions.mode() & 0o777,
-            0o644,
-            "certificate should have 0o644 permissions"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_certificate_bundle_write_no_ca() {
-        use tempfile::TempDir;
-
-        let temp_dir = TempDir::new().unwrap();
-        let cert_path = temp_dir.path().join("cert.pem");
-        let key_path = temp_dir.path().join("key.pem");
-
-        let bundle = CertificateBundle {
-            cert_pem: b"fake cert".to_vec(),
-            key_pem: b"fake key".to_vec(),
-            ca_chain: None,
-            serial_number: "test".to_string(),
-            expires_at: 1234567890,
-        };
-
-        // Create a dummy CA path even though ca_chain is None
-        let ca_path = temp_dir.path().join("ca.pem");
-        bundle
-            .write_to_files(&cert_path, &key_path, &ca_path)
-            .await
-            .unwrap();
-
-        // Verify files exist
-        assert!(cert_path.exists());
-        assert!(key_path.exists());
-        // CA file should NOT exist since ca_chain is None
-        assert!(!ca_path.exists());
-
-        // Verify contents
-        let cert_content = std::fs::read(&cert_path).unwrap();
-        assert_eq!(cert_content, b"fake cert");
-        let key_content = std::fs::read(&key_path).unwrap();
-        assert_eq!(key_content, b"fake key");
     }
 }

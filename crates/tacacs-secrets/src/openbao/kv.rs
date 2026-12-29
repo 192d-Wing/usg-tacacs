@@ -33,7 +33,7 @@ pub struct KvMetadata {
 }
 
 /// Simple string value wrapper for secrets that are just strings.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[allow(dead_code)]
 pub struct StringValue {
     pub value: String,

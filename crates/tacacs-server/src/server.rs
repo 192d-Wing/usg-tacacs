@@ -87,6 +87,7 @@ use crate::icam::{IcamAuthResult, IcamConfig, icam_authenticate};
 use crate::icam_device::{DeviceFlowConfig, icam_device_auth_start, icam_device_format_prompt};
 use crate::jit_lease::NadIdentity;
 use crate::jit_lease_store::{JitLeaseStore, JitNadAuthenticator};
+use crate::nad_reconciler::{NadSecret, RuntimeNadSnapshot};
 use crate::policy::enforce_server_msg;
 use crate::session::{SingleConnectState, TaskIdTracker};
 use crate::session_registry::SessionRegistry;
@@ -103,6 +104,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, RwLock};
@@ -119,9 +121,10 @@ use usg_tacacs_proto::{
     AUTHOR_STATUS_ERROR, AUTHOR_STATUS_FAIL, AUTHOR_STATUS_PASS_ADD, AccountingRequest,
     AccountingResponse, AuthSessionState, AuthenContinue, AuthenData, AuthenPacket, AuthenReply,
     AuthenStart, AuthorizationRequest, AuthorizationResponse, CAPABILITY_FLAG_REQUEST,
-    CAPABILITY_FLAG_RESPONSE, Capability, Packet, read_packet, validate_accounting_response_header,
-    validate_author_response_header, write_accounting_response, write_authen_reply,
-    write_author_response,
+    CAPABILITY_FLAG_RESPONSE, Capability, FLAG_UNENCRYPTED, Header, Packet, TYPE_ACCT, TYPE_AUTHEN,
+    TYPE_AUTHOR, Transport, UnencryptedFlagMissing, VERSION, read_packet,
+    validate_accounting_response_header, validate_author_response_header,
+    write_accounting_response, write_authen_reply, write_author_response,
 };
 
 /// Normalize IPv4-mapped IPv6 addresses to their IPv4 equivalent.
@@ -212,7 +215,7 @@ impl ConnLimiter {
     /// | Control | Name | Implementation |
     /// |---------|------|----------------|
     /// | AC-10 | Concurrent Session Control | Enforces maximum concurrent connections per IP |
-    async fn try_acquire(&self, ip: IpAddr) -> Option<ConnGuard> {
+    pub(crate) async fn try_acquire(&self, ip: IpAddr) -> Option<ConnGuard> {
         let normalized = normalize_ip(ip);
         if self.max_per_ip == 0 {
             return Some(ConnGuard {
@@ -234,12 +237,22 @@ impl ConnLimiter {
         })
     }
 
+    /// Free one slot of the given IP, and forget the IP with its last slot.
+    ///
+    /// # NIST Controls
+    ///
+    /// | Control | Name | Implementation |
+    /// |---------|------|----------------|
+    /// | SC-5 | Denial of Service Protection | The map holds connected addresses only |
     async fn release(&self, ip: IpAddr) {
         let mut map = self.counts.lock().await;
-        if let Some(v) = map.get_mut(&ip)
-            && *v > 0
-        {
-            *v -= 1;
+        // Without a limit there is no entry.
+        let Some(count) = map.get_mut(&ip) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(&ip);
         }
     }
 }
@@ -271,7 +284,7 @@ enum LoopControl {
     Break,
 }
 
-struct ConnGuard {
+pub(crate) struct ConnGuard {
     ip: IpAddr,
     limiter: ConnLimiter,
 }
@@ -322,13 +335,14 @@ pub(crate) struct ConnectionConfig {
 /// |---------|------|----------------|
 /// | AC-3 | Access Enforcement | Contains policy engine for authorization |
 /// | IA-2 | Identification and Authentication | Contains credentials and LDAP config |
-/// | SC-8 | Transmission Confidentiality | Contains shared secret for obfuscation |
 #[derive(Clone)]
 pub(crate) struct AuthContext {
     /// Policy engine for authorization decisions
     pub policy: Arc<RwLock<PolicyEngine>>,
-    /// Shared secret for TACACS+ body obfuscation (legacy)
-    pub secret: Option<Arc<Vec<u8>>>,
+    /// Fallback secret of the legacy listener for sources without their own one.
+    /// Read only when a legacy connection is accepted; the transport of a
+    /// connection never depends on it.
+    pub secret: Option<Arc<NadSecret>>,
     /// Static credentials for PAP/CHAP authentication
     pub credentials: Arc<StaticCreds>,
     /// LDAP configuration for external authentication
@@ -344,14 +358,10 @@ pub(crate) struct AuthContext {
     /// Per-source-IP failed-auth rate limiter (AC-7/SC-5); throttles spray
     /// across distinct usernames from one source.
     pub ip_limiter: Arc<crate::ip_limiter::IpRateLimiter>,
-    /// HMAC-SHA256 key for audit event signing; `None` disables signing (AU-9).
-    pub audit_hmac_key: Option<Arc<Vec<u8>>>,
     /// Authoritative JIT lease store, enabled only for explicitly managed NADs.
     pub jit_lease_store: Option<Arc<JitLeaseStore>>,
     /// Certificate identities that must use JIT authentication exclusively.
     pub jit_managed_nads: Arc<HashSet<String>>,
-    /// Atomically replaceable reconciled NAD runtime state.
-    pub runtime_nads: Option<Arc<crate::nad_reconciler::RuntimeNadRegistry>>,
     /// Trusted NAD identity selected from the authenticated client certificate.
     pub jit_nad_identity: Option<NadIdentity>,
 }
@@ -449,28 +459,39 @@ fn extract_cert_names(x509: &X509) -> Vec<String> {
     names
 }
 
-/// Check if any certificate name matches allowlists.
+/// Check a certificate against the active NADs and the allowlists.
+///
+/// An API NAD that is not active, for example in conflict, is still meant to be
+/// managed. Its certificate is refused, also when an allowlist contains the name.
 ///
 /// # NIST Controls
 ///
 /// | Control | Name | Implementation |
 /// |---------|------|----------------|
+/// | IA-3 | Device Identification | Refuses the certificate of a NAD that is not active |
 /// | SC-23 | Session Authenticity | Enforce only authorized devices can connect |
 fn check_cert_names_allowed(
     names: &[String],
     allowed_cn: &[String],
     allowed_san: &[String],
-    runtime_nads: Option<&crate::nad_reconciler::RuntimeNadRegistry>,
+    active_nads: Option<&RuntimeNadSnapshot>,
 ) -> Result<()> {
     let static_match = names
         .iter()
         .any(|n| allowed_cn.iter().any(|a| a == n) || allowed_san.iter().any(|a| a == n));
-    let runtime_match = runtime_nads.is_some_and(|registry| {
-        let snapshot = registry.snapshot();
+    let runtime_match = active_nads.is_some_and(|snapshot| {
         names
             .iter()
             .any(|name| snapshot.tls_identities.contains_key(name))
     });
+    let inactive_match = active_nads.is_some_and(|snapshot| {
+        names
+            .iter()
+            .any(|name| snapshot.inactive_certificates.contains(name))
+    });
+    if inactive_match && !runtime_match {
+        anyhow::bail!("client certificate belongs to a NAD that is not active: {names:?}");
+    }
 
     if static_match || runtime_match {
         Ok(())
@@ -496,23 +517,30 @@ fn enforce_client_cert_policy(
     peer: &SocketAddr,
     allowed_cn: &[String],
     allowed_san: &[String],
-    runtime_nads: Option<&crate::nad_reconciler::RuntimeNadRegistry>,
+    active_nads: Option<&RuntimeNadSnapshot>,
 ) -> Result<Vec<String>> {
     let x509 = extract_cert_from_tls_stream(stream, peer)?;
     let names = extract_cert_names(&x509);
-    if !allowed_cn.is_empty() || !allowed_san.is_empty() || runtime_nads.is_some() {
-        check_cert_names_allowed(&names, allowed_cn, allowed_san, runtime_nads)?;
+    if !allowed_cn.is_empty() || !allowed_san.is_empty() || active_nads.is_some() {
+        check_cert_names_allowed(&names, allowed_cn, allowed_san, active_nads)?;
     }
     Ok(names)
 }
 
-fn auth_ctx_with_nad_identity(base: AuthContext, cert_names: &[String]) -> Result<AuthContext> {
-    let runtime_snapshot = base
-        .runtime_nads
-        .as_ref()
-        .map(|registry| registry.snapshot());
-    let runtime_identity = runtime_snapshot
-        .as_ref()
+/// Build the `AuthContext` of one TLS peer. `active_nads` must be the snapshot that
+/// admitted the certificate.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | NAD identity from the client certificate only |
+fn auth_ctx_with_nad_identity(
+    base: AuthContext,
+    cert_names: &[String],
+    active_nads: Option<&RuntimeNadSnapshot>,
+) -> Result<AuthContext> {
+    let runtime_identity = active_nads
         .map(|snapshot| select_reconciled_nad_identity(cert_names, &snapshot.tls_identities))
         .transpose()?
         .flatten();
@@ -521,9 +549,8 @@ fn auth_ctx_with_nad_identity(base: AuthContext, cert_names: &[String]) -> Resul
         &base.jit_managed_nads,
     )?);
     Ok(AuthContext {
-        // RFC 9887 protects the TACACS+ body with TLS and does not use the
-        // legacy shared-secret transform. The legacy listener independently
-        // requires and installs a per-NAD secret before packet processing.
+        // RFC 9887 §4: TLS protects the TACACS+ body, so a shared secret has no
+        // use here. `serve_tls` states the transport; it does not follow from this.
         secret: None,
         jit_nad_identity,
         ..base
@@ -574,8 +601,8 @@ fn select_managed_nad_identity(
 /// | AU-9 | Protection of Audit Information | Global key for log integrity signing |
 static AUDIT_HMAC_KEY: OnceLock<Option<Vec<u8>>> = OnceLock::new();
 
-/// Initialize the audit HMAC key from `AuthContext`.  Must be called once
-/// before the first audit event is emitted.
+/// Initialize the audit HMAC key from the start-up configuration.  Must be called
+/// once before the first audit event is emitted.
 pub(crate) fn init_audit_hmac(key: Option<&Arc<Vec<u8>>>) {
     let _ = AUDIT_HMAC_KEY.set(key.map(|k| k.as_ref().clone()));
 }
@@ -865,6 +892,13 @@ fn validate_acct_required_attrs(
 }
 
 /// Validate numeric accounting attributes and status code ranges.
+///
+/// `task_id` is not one of them: RFC 8907 §8.3 forbids servers to make
+/// assumptions about its format.
+///
+/// # NIST Controls
+/// - **SI-10 (Information Input Validation)**: Checks the attributes with a numeric type
+/// - **AU-12 (Audit Record Generation)**: A record is not lost for its task_id format
 fn validate_acct_numeric_attrs(is_stop: bool, req: &AccountingRequest) -> Result<(), &'static str> {
     let attrs = req.attributes();
     let parse_u32 = |key: &str| -> Result<Option<u32>, &'static str> {
@@ -881,8 +915,7 @@ fn validate_acct_numeric_attrs(is_stop: bool, req: &AccountingRequest) -> Result
         Ok(None)
     };
 
-    // Validate required numeric fields
-    parse_u32("task_id")?;
+    // Validate numeric fields
     parse_u32("elapsed_time")?;
 
     if let Some(code) = parse_u32("status")? {
@@ -1280,65 +1313,101 @@ pub async fn serve_tls(
         let conn_cfg = conn_cfg.clone();
         let conn_tls_identity = tls_identity.clone();
         let conn_registry = registry.clone();
-        tokio::spawn(async move {
-            let peer_ip = peer_addr.ip();
-            let guard = match conn_cfg.conn_limiter.try_acquire(peer_ip).await {
-                Some(g) => g,
-                None => {
-                    warn!(peer = %peer_addr, "connection rejected: per-peer limit exceeded");
-                    return;
-                }
-            };
-            match conn_acceptor.accept(socket).await {
-                Ok(stream) => {
-                    let cert_names = match enforce_client_cert_policy(
-                        &stream,
-                        &peer_addr,
-                        &conn_tls_identity.allowed_cn,
-                        &conn_tls_identity.allowed_san,
-                        conn_tls_identity.runtime_nads.as_deref(),
-                    ) {
-                        Ok(names) => names,
-                        Err(err) => {
-                            warn!(error = %err, peer = %peer_addr, "TLS client cert rejected");
-                            return;
-                        }
-                    };
-                    let conn_auth_ctx = match auth_ctx_with_nad_identity(conn_auth_ctx, &cert_names)
-                    {
-                        Ok(context) => context,
-                        Err(err) => {
-                            warn!(error = %err, peer = %peer_addr, "ambiguous JIT NAD identity");
-                            return;
-                        }
-                    };
-                    if let Err(err) = handle_connection(
-                        stream,
-                        peer_addr,
-                        conn_auth_ctx,
-                        &conn_cfg,
-                        guard,
-                        conn_registry,
-                    )
-                    .await
-                    {
-                        warn!(error = %err, peer = %peer_addr, "connection closed with error");
-                    }
-                }
-                Err(err) => warn!(error = %err, peer = %peer_addr, "TLS handshake failed"),
-            }
-        });
+        tokio::spawn(serve_tls_connection(
+            socket,
+            peer_addr,
+            conn_acceptor,
+            conn_auth_ctx,
+            conn_cfg,
+            conn_tls_identity,
+            conn_registry,
+        ));
     }
 }
 
-/// Serve TACACS+ over legacy (non-TLS) connections.
+/// Time limit for a TLS handshake, from the accepted connection to its end.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Complete the TLS handshake with one peer, or close its connection.
 ///
 /// # NIST Controls
 ///
 /// | Control | Name | Implementation |
 /// |---------|------|----------------|
-/// | AC-10 | Concurrent Session Control | Registers connections with session registry |
-/// | SC-7 | Boundary Protection | Per-NAD secret enforcement |
+/// | SC-5 | Denial of Service Protection | Fixed time limit on the handshake |
+pub(crate) async fn accept_tls(
+    acceptor: &TlsAcceptor,
+    socket: tokio::net::TcpStream,
+) -> Result<TlsStream<tokio::net::TcpStream>> {
+    let handshake = timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(socket)).await;
+    let stream = handshake.context("time limit reached")?;
+    stream.context("handshake refused")
+}
+
+/// Authenticate one TLS peer and serve its packets.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-3 | Device Identification | NAD identity from the client certificate only |
+/// | SC-5 | Denial of Service Protection | Per-IP connection limit, then a time limit on the handshake |
+async fn serve_tls_connection(
+    socket: tokio::net::TcpStream,
+    peer_addr: SocketAddr,
+    acceptor: TlsAcceptor,
+    auth_ctx: AuthContext,
+    conn_cfg: ConnectionConfig,
+    tls_identity: TlsIdentityConfig,
+    registry: Arc<SessionRegistry>,
+) {
+    let Some(guard) = conn_cfg.conn_limiter.try_acquire(peer_addr.ip()).await else {
+        warn!(peer = %peer_addr, "connection rejected: per-peer limit exceeded");
+        return;
+    };
+    let stream = match accept_tls(&acceptor, socket).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            warn!(error = %format_args!("{err:#}"), peer = %peer_addr, "TLS handshake failed");
+            return;
+        }
+    };
+    // One snapshot for both steps: a refresh between them could take the identity
+    // away from a certificate that is already admitted.
+    let snapshot = tls_identity
+        .runtime_nads
+        .as_ref()
+        .map(|nads| nads.snapshot());
+    let cert_names = match enforce_client_cert_policy(
+        &stream,
+        &peer_addr,
+        &tls_identity.allowed_cn,
+        &tls_identity.allowed_san,
+        snapshot.as_deref(),
+    ) {
+        Ok(names) => names,
+        Err(err) => {
+            warn!(error = %err, peer = %peer_addr, "TLS client cert rejected");
+            return;
+        }
+    };
+    let auth_ctx = match auth_ctx_with_nad_identity(auth_ctx, &cert_names, snapshot.as_deref()) {
+        Ok(context) => context,
+        Err(err) => {
+            warn!(error = %err, peer = %peer_addr, "ambiguous JIT NAD identity");
+            return;
+        }
+    };
+    let transport = Transport::Tls;
+    if let Err(err) = handle_connection(
+        stream, peer_addr, auth_ctx, &conn_cfg, guard, registry, transport,
+    )
+    .await
+    {
+        warn!(error = %err, peer = %peer_addr, "connection closed with error");
+    }
+}
+
 /// Determine the active identity source label for audit events.
 fn resolve_identity_source(
     icam: &Option<Arc<IcamConfig>>,
@@ -1356,31 +1425,70 @@ fn resolve_identity_source(
 /// Build a per-NAD legacy `AuthContext` from trusted source configuration.
 fn auth_ctx_with_legacy_nad(
     base: AuthContext,
-    secret: Option<Arc<Vec<u8>>>,
     jit_nad_identity: Option<NadIdentity>,
 ) -> AuthContext {
     AuthContext {
-        policy: base.policy.clone(),
-        secret,
-        credentials: base.credentials.clone(),
-        ldap: base.ldap.clone(),
-        icam: base.icam.clone(),
-        device_flow: base.device_flow.clone(),
-        username_limiter: base.username_limiter.clone(),
-        ip_limiter: base.ip_limiter.clone(),
-        audit_hmac_key: base.audit_hmac_key.clone(),
-        jit_lease_store: base.jit_lease_store.clone(),
-        jit_managed_nads: base.jit_managed_nads.clone(),
-        runtime_nads: base.runtime_nads.clone(),
         jit_nad_identity,
+        ..base
     }
 }
 
+/// Where the legacy listener finds the secret and identity of a source address.
+#[derive(Clone)]
+struct LegacyNadSources {
+    secrets: Arc<HashMap<IpAddr, Arc<NadSecret>>>,
+    jit_identities: Arc<HashMap<IpAddr, NadIdentity>>,
+    /// Reconciled state; when set, it replaces both maps above.
+    runtime_nads: Option<Arc<crate::nad_reconciler::RuntimeNadRegistry>>,
+}
+
+impl LegacyNadSources {
+    /// Secret and JIT identity for one source address, from one snapshot.
+    ///
+    /// `fallback` applies only without a runtime registry, and only when no NAD has
+    /// its own secret. With a registry, an unknown source gets no secret: it may be a
+    /// managed NAD whose secret is unavailable, which must not lose its identity.
+    ///
+    /// # NIST Controls
+    ///
+    /// | Control | Name | Implementation |
+    /// |---------|------|----------------|
+    /// | IA-3 | Device Identification | Identity from the source address, not from a packet |
+    fn lookup(
+        &self,
+        source: IpAddr,
+        fallback: Option<&Arc<NadSecret>>,
+    ) -> (Option<Arc<NadSecret>>, Option<NadIdentity>) {
+        let source = normalize_ip(source);
+        if let Some(registry) = &self.runtime_nads {
+            let active = registry.snapshot();
+            return (
+                active.legacy_secrets.get(&source).cloned(),
+                active.legacy_identities.get(&source).cloned(),
+            );
+        }
+        let secret = if self.secrets.is_empty() {
+            fallback.cloned()
+        } else {
+            self.secrets.get(&source).cloned()
+        };
+        (secret, self.jit_identities.get(&source).cloned())
+    }
+}
+
+/// Serve TACACS+ over legacy (non-TLS) connections.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | AC-10 | Concurrent Session Control | Registers connections with session registry |
+/// | SC-7 | Boundary Protection | Per-NAD secret enforcement |
 pub async fn serve_legacy(
     addr: SocketAddr,
     auth_ctx: AuthContext,
     conn_cfg: ConnectionConfig,
-    nad_secrets: Arc<HashMap<IpAddr, Arc<Vec<u8>>>>,
+    nad_secrets: Arc<HashMap<IpAddr, Arc<NadSecret>>>,
     jit_legacy_nads: Arc<HashMap<IpAddr, NadIdentity>>,
     runtime_nads: Option<Arc<crate::nad_reconciler::RuntimeNadRegistry>>,
     registry: Arc<SessionRegistry>,
@@ -1389,59 +1497,61 @@ pub async fn serve_legacy(
         .await
         .with_context(|| format!("binding legacy listener {}", addr))?;
     info!("listening for legacy TACACS+ on {}", addr);
+    let nad_sources = LegacyNadSources {
+        secrets: nad_secrets,
+        jit_identities: jit_legacy_nads,
+        runtime_nads,
+    };
     loop {
         let (socket, peer_addr) = listener.accept().await?;
-        let conn_auth_ctx = auth_ctx.clone();
-        let conn_cfg = conn_cfg.clone();
-        let conn_nad_secrets = nad_secrets.clone();
-        let conn_jit_legacy_nads = jit_legacy_nads.clone();
-        let conn_runtime_nads = runtime_nads.clone();
-        let conn_registry = registry.clone();
-        tokio::spawn(async move {
-            let peer_ip = peer_addr.ip();
-            let guard = match conn_cfg.conn_limiter.try_acquire(peer_ip).await {
-                Some(g) => g,
-                None => {
-                    warn!(peer = %peer_addr, "connection rejected: per-peer limit exceeded");
-                    return;
-                }
-            };
-            let runtime_snapshot = conn_runtime_nads.as_ref().map(|value| value.snapshot());
-            let active_secrets = runtime_snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.legacy_secrets.as_ref())
-                .unwrap_or(conn_nad_secrets.as_ref());
-            let conn_secret = if active_secrets.is_empty() {
-                conn_auth_ctx.secret.clone()
-            } else {
-                active_secrets.get(&normalize_ip(peer_addr.ip())).cloned()
-            };
-            if conn_secret.is_none() {
-                warn!(peer = %peer_addr, "legacy connection rejected: NAD not in allowlist");
-                return;
-            }
-            let active_identities = runtime_snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.legacy_identities.as_ref())
-                .unwrap_or(conn_jit_legacy_nads.as_ref());
-            let jit_nad_identity = active_identities
-                .get(&normalize_ip(peer_addr.ip()))
-                .cloned();
-            let per_nad_auth_ctx =
-                auth_ctx_with_legacy_nad(conn_auth_ctx, conn_secret, jit_nad_identity);
-            if let Err(err) = handle_connection(
-                socket,
-                peer_addr,
-                per_nad_auth_ctx,
-                &conn_cfg,
-                guard,
-                conn_registry,
-            )
-            .await
-            {
-                warn!(error = %err, peer = %peer_addr, "connection closed with error");
-            }
-        });
+        tokio::spawn(serve_legacy_connection(
+            socket,
+            peer_addr,
+            auth_ctx.clone(),
+            conn_cfg.clone(),
+            nad_sources.clone(),
+            registry.clone(),
+        ));
+    }
+}
+
+/// Identify one legacy peer by its source address and serve its packets.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-5 | Denial of Service Protection | Per-IP connection limit |
+/// | SC-7 | Boundary Protection | A source without a secret is dropped before any read |
+async fn serve_legacy_connection(
+    socket: tokio::net::TcpStream,
+    peer_addr: SocketAddr,
+    auth_ctx: AuthContext,
+    conn_cfg: ConnectionConfig,
+    nad_sources: LegacyNadSources,
+    registry: Arc<SessionRegistry>,
+) {
+    let Some(guard) = conn_cfg.conn_limiter.try_acquire(peer_addr.ip()).await else {
+        warn!(peer = %peer_addr, "connection rejected: per-peer limit exceeded");
+        return;
+    };
+    let (secret, jit_nad_identity) = nad_sources.lookup(peer_addr.ip(), auth_ctx.secret.as_ref());
+    // No secret means no transport: the connection ends here and cannot get the
+    // rules of the TLS listener.
+    let Some(secret) = secret else {
+        warn!(peer = %peer_addr, "legacy connection rejected: NAD not in allowlist");
+        return;
+    };
+    let auth_ctx = auth_ctx_with_legacy_nad(auth_ctx, jit_nad_identity);
+    let transport = Transport::Legacy {
+        secret: secret.as_slice(),
+    };
+    if let Err(err) = handle_connection(
+        socket, peer_addr, auth_ctx, &conn_cfg, guard, registry, transport,
+    )
+    .await
+    {
+        warn!(error = %err, peer = %peer_addr, "connection closed with error");
     }
 }
 
@@ -1510,7 +1620,7 @@ async fn cleanup_connection(connection_id: u64, peer: &str, registry: &Arc<Sessi
 /// Returns error message if validation fails, None if validation passes.
 /// Validate single-connect authorization request against the established session.
 ///
-/// RFC 8907 §5.3: in single-connect mode, auth, authz, and accounting are
+/// RFC 8907 §4.3: in single-connect mode, auth, authz, and accounting are
 /// independent TACACS+ sessions that share one TCP connection and each carry
 /// their own randomly-generated `session_id`.  The `session_id` fields are
 /// NOT required to match across transaction types; only the bound username
@@ -1616,7 +1726,7 @@ fn validate_authen_single_connect(
 /// Validate single-connect accounting request against the established session.
 ///
 /// Accounting transactions generate their own session_id even on a shared
-/// single-connect TCP connection (RFC 8907 §5.3); only the bound username
+/// single-connect TCP connection (RFC 8907 §4.3); only the bound username
 /// must be consistent across transactions.
 ///
 /// # NIST Controls
@@ -1644,7 +1754,7 @@ fn validate_acct_single_connect(
     // RFC 8907 §7: accounting is an independent transaction that MAY arrive on a
     // connection where no authentication has occurred (it carries its own `user`).
     // A standalone accounting record is therefore permitted; accounting also
-    // carries its own session_id (RFC 8907 §5.3), so we never compare session_ids
+    // carries its own session_id (RFC 8907 §4.3), so we never compare session_ids
     // across transaction types. Only enforce consistency when a user is bound.
     if let Some(ref bound_user) = single_connect.user
         && bound_user != &request.user
@@ -1655,6 +1765,37 @@ fn validate_acct_single_connect(
     }
 
     None
+}
+
+/// Time limit for one whole reply. A peer that does not read holds its connection,
+/// and its slot in the per-IP limit, no longer than this.
+const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Write one reply within the time limit.
+///
+/// After an error the reply can be incomplete on the wire, so the caller must close
+/// the connection.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-5 | Denial of Service Protection | Fixed time limit on every reply |
+async fn send_reply(write: impl Future<Output = Result<()>>) -> Result<()> {
+    timeout(REPLY_WRITE_TIMEOUT, write)
+        .await
+        .context("time limit for the reply reached")?
+}
+
+/// Send a reply after which the connection closes in any case, and log a failure.
+///
+/// For ERROR replies only: the request is refused in any case, so nothing else depends
+/// on them. This function records only the failure to send; the refusal itself is for
+/// the caller to audit or log.
+async fn try_send_reply(write: impl Future<Output = Result<()>>) {
+    if let Err(err) = send_reply(write).await {
+        debug!(error = %format_args!("{err:#}"), "reply not sent");
+    }
 }
 
 /// Handle capability exchange packet.
@@ -1668,7 +1809,7 @@ async fn handle_capability_packet<S>(
     stream: &mut S,
     cap: &Capability,
     peer: &str,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -1701,7 +1842,8 @@ where
             capabilities: cap.capabilities,
             tlvs: Vec::new(),
         };
-        usg_tacacs_proto::write_capability(stream, &cap.header, &resp, secret).await?;
+        let write = usg_tacacs_proto::write_capability(stream, &cap.header, &resp, transport);
+        send_reply(write).await?;
     }
 
     Ok(())
@@ -1980,7 +2122,7 @@ fn authorize_user_command(
 async fn handle_authz_rfc_error<S>(
     stream: &mut S,
     request: &AuthorizationRequest,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
     err: anyhow::Error,
 ) -> Result<LoopControl>
@@ -2003,7 +2145,13 @@ where
         "rfc-validate",
         &response.data,
     );
-    let _ = write_author_response(stream, &request.header, &response, secret).await;
+    try_send_reply(write_author_response(
+        stream,
+        &request.header,
+        &response,
+        transport,
+    ))
+    .await;
     Ok(LoopControl::Break)
 }
 
@@ -2011,7 +2159,7 @@ where
 async fn handle_authz_single_connect_error<S>(
     stream: &mut S,
     request: &AuthorizationRequest,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     err_msg: String,
 ) -> Result<LoopControl>
 where
@@ -2023,7 +2171,13 @@ where
         "single-connect",
         Some("violation".into()),
     );
-    let _ = write_author_response(stream, &request.header, &response, secret).await;
+    try_send_reply(write_author_response(
+        stream,
+        &request.header,
+        &response,
+        transport,
+    ))
+    .await;
     Ok(LoopControl::Break)
 }
 
@@ -2164,7 +2318,7 @@ async fn handle_authorization_packet<S>(
     single_connect: &SingleConnectState,
     policy: &Arc<RwLock<PolicyEngine>>,
     ldap: &Option<Arc<LdapConfig>>,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
 ) -> Result<LoopControl>
 where
@@ -2178,11 +2332,11 @@ where
     if let Err(err) =
         usg_tacacs_proto::validate_author_request_with_services(request, &custom_services)
     {
-        return handle_authz_rfc_error(stream, request, secret, peer, err).await;
+        return handle_authz_rfc_error(stream, request, transport, peer, err).await;
     }
 
     if let Some(err_msg) = validate_authz_single_connect(single_connect, request, peer) {
-        return handle_authz_single_connect_error(stream, request, secret, err_msg).await;
+        return handle_authz_single_connect_error(stream, request, transport, err_msg).await;
     }
 
     let decision = match validate_authorization_semantics(request, &custom_services) {
@@ -2201,9 +2355,14 @@ where
         warn!(error = %err, peer = %peer, "authorization header invalid");
     }
 
-    write_author_response(stream, &request.header, &decision, secret)
-        .await
-        .with_context(|| "sending TACACS+ response")?;
+    send_reply(write_author_response(
+        stream,
+        &request.header,
+        &decision,
+        transport,
+    ))
+    .await
+    .with_context(|| "sending TACACS+ response")?;
 
     Ok(LoopControl::Continue)
 }
@@ -2221,11 +2380,12 @@ fn track_task_id(
     peer: &str,
 ) -> Result<(), &'static str> {
     let attrs = request.attributes();
-    let task_id: Option<u32> = attrs
+    // RFC 8907 §8.3: compare the value as sent, whatever its format is.
+    let task_id = attrs
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case("task_id"))
         .and_then(|a| a.value.as_deref())
-        .and_then(|v| v.parse().ok());
+        .filter(|value| !value.is_empty()); // identifies no task
     if let Some(tid) = task_id {
         if request.flags & ACCT_FLAG_START != 0 {
             task_tracker.start(tid)?;
@@ -2379,7 +2539,7 @@ async fn handle_acct_rfc_validation_error<S>(
     stream: &mut S,
     request: &AccountingRequest,
     err: &str,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
 ) -> Result<LoopControl>
 where
@@ -2408,7 +2568,13 @@ where
         "rfc-validate",
         &meta,
     );
-    let _ = write_accounting_response(stream, &request.header, &response, secret).await;
+    try_send_reply(write_accounting_response(
+        stream,
+        &request.header,
+        &response,
+        transport,
+    ))
+    .await;
     Ok(LoopControl::Break)
 }
 
@@ -2499,31 +2665,62 @@ fn build_acct_response_from_validation(
     }
 }
 
+/// Handle single-connect validation error for accounting.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-23 | Session Authenticity | Closes a connection that breaks its single-connect binding |
+async fn handle_acct_single_connect_error<S>(
+    stream: &mut S,
+    request: &AccountingRequest,
+    transport: Transport<'_>,
+    err_msg: String,
+) -> Result<LoopControl>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let response = AccountingResponse {
+        status: ACCT_STATUS_ERROR,
+        server_msg: err_msg,
+        data: String::new(),
+        args: Vec::new(),
+    };
+    try_send_reply(write_accounting_response(
+        stream,
+        &request.header,
+        &response,
+        transport,
+    ))
+    .await;
+    Ok(LoopControl::Break)
+}
+
 async fn handle_accounting_packet<S>(
     stream: &mut S,
     request: &AccountingRequest,
     single_connect: &SingleConnectState,
     task_tracker: &mut TaskIdTracker,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
 ) -> Result<LoopControl>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     if let Err(err) = usg_tacacs_proto::validate_accounting_request(request) {
-        return handle_acct_rfc_validation_error(stream, request, &err.to_string(), secret, peer)
-            .await;
+        return handle_acct_rfc_validation_error(
+            stream,
+            request,
+            &err.to_string(),
+            transport,
+            peer,
+        )
+        .await;
     }
 
     if let Some(err_msg) = validate_acct_single_connect(single_connect, request, peer) {
-        let response = AccountingResponse {
-            status: ACCT_STATUS_ERROR,
-            server_msg: err_msg,
-            data: String::new(),
-            args: Vec::new(),
-        };
-        let _ = write_accounting_response(stream, &request.header, &response, secret).await;
-        return Ok(LoopControl::Break);
+        return handle_acct_single_connect_error(stream, request, transport, err_msg).await;
     }
 
     if let Err(err) = request
@@ -2553,9 +2750,14 @@ where
         );
     }
 
-    write_accounting_response(stream, &request.header, &response, secret)
-        .await
-        .with_context(|| "sending TACACS+ accounting response")?;
+    send_reply(write_accounting_response(
+        stream,
+        &request.header,
+        &response,
+        transport,
+    ))
+    .await
+    .with_context(|| "sending TACACS+ accounting response")?;
 
     Ok(LoopControl::Continue)
 }
@@ -2595,7 +2797,7 @@ async fn validate_authen_rfc<S>(
     stream: &mut S,
     packet: &AuthenPacket,
     session_id: u32,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
 ) -> Result<bool>
 where
@@ -2621,7 +2823,7 @@ where
                     "rfc-validate",
                     &err.to_string(),
                 );
-                let _ = write_authen_reply(stream, &start.header, &reply, secret).await;
+                try_send_reply(write_authen_reply(stream, &start.header, &reply, transport)).await;
                 return Ok(false);
             }
         }
@@ -2644,7 +2846,7 @@ where
                     "rfc-validate",
                     &err.to_string(),
                 );
-                let _ = write_authen_reply(stream, &cont.header, &reply, secret).await;
+                try_send_reply(write_authen_reply(stream, &cont.header, &reply, transport)).await;
                 return Ok(false);
             }
         }
@@ -2749,7 +2951,7 @@ async fn handle_auth_sequence_error<S>(
     cont: &AuthenContinue,
     state: &AuthSessionState,
     session_id: u32,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
     err: anyhow::Error,
 ) -> Result<()>
@@ -2773,7 +2975,7 @@ where
         "sequence",
         &err.to_string(),
     );
-    let _ = write_authen_reply(stream, &cont.header, &reply, secret).await;
+    try_send_reply(write_authen_reply(stream, &cont.header, &reply, transport)).await;
     Ok(())
 }
 
@@ -2799,7 +3001,7 @@ async fn get_or_create_auth_state<'a, S>(
     packet: &AuthenPacket,
     auth_states: &'a mut HashMap<u32, AuthSessionState>,
     session_id: u32,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
 ) -> Result<Option<&'a mut AuthSessionState>>
 where
@@ -2826,7 +3028,7 @@ where
     if let AuthenPacket::Continue(cont) = packet
         && let Err(err) = state.validate_client(&cont.header)
     {
-        handle_auth_sequence_error(stream, cont, state, session_id, secret, peer, err).await?;
+        handle_auth_sequence_error(stream, cont, state, session_id, transport, peer, err).await?;
         return Ok(None);
     }
 
@@ -3609,11 +3811,13 @@ const DEFAULT_AUTH_FAILURE_MSG: &str = "invalid credentials";
 /// disclosure / AC-7). The real "lockout" reason is preserved in the audit log
 /// because `log_terminal_authen_status` runs before this sanitization. No-op
 /// for non-FAIL replies and for failures that do not reveal lockout state.
+///
+/// `failure_msg` may be empty: a policy can turn the failure text off.
+///
+/// # NIST Controls
+/// - **AC-7 (Unsuccessful Logon Attempts)**: The reply does not name a lockout
+/// - **IA-6 (Authenticator Feedback)**: The lockout text is replaced
 fn sanitize_locked_out_message(reply: &mut AuthenReply, failure_msg: &str) {
-    assert!(
-        !failure_msg.is_empty(),
-        "generic failure message must not be empty"
-    );
     if reply.status != AUTHEN_STATUS_FAIL {
         return;
     }
@@ -3641,7 +3845,7 @@ async fn finalize_authentication<S>(
     connection_id: u64,
     registry: &Arc<SessionRegistry>,
     policy: &Arc<RwLock<PolicyEngine>>,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
 ) -> Result<LoopControl>
 where
@@ -3676,12 +3880,12 @@ where
         sanitize_locked_out_message(&mut reply, &failure_msg);
     }
 
-    write_authen_reply(stream, header, &reply, secret)
+    send_reply(write_authen_reply(stream, header, &reply, transport))
         .await
         .with_context(|| "sending TACACS+ auth reply")?;
 
     if !is_terminal && let Some(st) = auth_states.get_mut(&session_id) {
-        st.last_seq = header.seq_no.wrapping_add(1); // RFC 8907 §5.4.1
+        st.last_seq = header.seq_no.wrapping_add(1); // RFC 8907 §4.1
         st.expect_client = true;
     }
     enforce_server_msg_policy(policy, auth_states, session_id, &mut reply, peer).await;
@@ -3731,7 +3935,7 @@ async fn handle_authen_single_connect_error<S>(
     stream: &mut S,
     packet: &AuthenPacket,
     err_msg: String,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
 ) -> Result<LoopControl>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -3747,7 +3951,7 @@ where
         server_msg_raw: Vec::new(),
         data: Vec::new(),
     };
-    let _ = write_authen_reply(stream, header, &reply, secret).await;
+    try_send_reply(write_authen_reply(stream, header, &reply, transport)).await;
     Ok(LoopControl::Break)
 }
 
@@ -3892,19 +4096,19 @@ async fn validate_authen_packet<S>(
     packet: &AuthenPacket,
     single_connect: &mut SingleConnectState,
     session_id: u32,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
 ) -> Result<Option<LoopControl>>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    if !validate_authen_rfc(stream, packet, session_id, secret, peer).await? {
+    if !validate_authen_rfc(stream, packet, session_id, transport, peer).await? {
         return Ok(Some(LoopControl::Break));
     }
     if let Some(err_msg) = validate_authen_single_connect(single_connect, packet, session_id, peer)
     {
         return Ok(Some(
-            handle_authen_single_connect_error(stream, packet, err_msg, secret).await?,
+            handle_authen_single_connect_error(stream, packet, err_msg, transport).await?,
         ));
     }
     Ok(None)
@@ -3977,7 +4181,7 @@ async fn handle_authentication_packet<S>(
     username_limiter: &Arc<crate::username_limiter::UsernameRateLimiter>,
     ip_limiter: &Arc<crate::ip_limiter::IpRateLimiter>,
     ascii_cfg: &AsciiConfig,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
     jit: Option<&JitNadAuthenticator>,
 ) -> Result<LoopControl>
@@ -3986,13 +4190,13 @@ where
 {
     let session_id = extract_session_id(&packet);
     if let Some(ctrl) =
-        validate_authen_packet(stream, &packet, single_connect, session_id, secret, peer).await?
+        validate_authen_packet(stream, &packet, single_connect, session_id, transport, peer).await?
     {
         return Ok(ctrl);
     }
     let single_connect_flag = extract_authen_single_connect_flag(&packet);
     let state =
-        match get_or_create_auth_state(stream, &packet, auth_states, session_id, secret, peer)
+        match get_or_create_auth_state(stream, &packet, auth_states, session_id, transport, peer)
             .await?
         {
             Some(s) => s,
@@ -4038,7 +4242,7 @@ where
         connection_id,
         registry,
         policy,
-        secret,
+        transport,
         peer,
     )
     .await
@@ -4047,7 +4251,7 @@ where
 /// Read packet with optional timeout for single-connect keepalive.
 async fn read_packet_with_keepalive<S>(
     stream: &mut S,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     single_connect: &SingleConnectState,
     keepalive_deadline: u64,
     peer: &str,
@@ -4055,7 +4259,7 @@ async fn read_packet_with_keepalive<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let read_future = read_packet(stream, secret);
+    let read_future = read_packet(stream, transport);
     if single_connect.active && keepalive_deadline > 0 {
         match timeout(Duration::from_secs(keepalive_deadline), read_future).await {
             Ok(res) => res,
@@ -4098,7 +4302,7 @@ async fn dispatch_packet_to_handler<S>(
     username_limiter: &Arc<crate::username_limiter::UsernameRateLimiter>,
     ip_limiter: &Arc<crate::ip_limiter::IpRateLimiter>,
     ascii_cfg: &AsciiConfig,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
     jit: Option<&JitNadAuthenticator>,
 ) -> Result<LoopControl>
@@ -4113,7 +4317,7 @@ where
                 single_connect,
                 policy,
                 ldap,
-                secret,
+                transport,
                 peer,
             )
             .await
@@ -4134,20 +4338,19 @@ where
                 username_limiter,
                 ip_limiter,
                 ascii_cfg,
-                secret,
+                transport,
                 peer,
                 jit,
             )
             .await
         }
         Packet::Capability(cap) => {
-            handle_capability_packet(stream, &cap, peer, secret)
-                .await
-                .ok();
+            handle_capability_packet(stream, &cap, peer, transport).await?;
             Ok(LoopControl::Continue)
         }
         Packet::Accounting(req) => {
-            handle_accounting_packet(stream, &req, single_connect, task_tracker, secret, peer).await
+            handle_accounting_packet(stream, &req, single_connect, task_tracker, transport, peer)
+                .await
         }
     }
 }
@@ -4219,7 +4422,7 @@ async fn check_api_termination(
 /// Returns `Ok(None)` when the connection should close cleanly.
 async fn read_packet_guarded<S>(
     stream: &mut S,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     single_connect: &SingleConnectState,
     deadline: u64,
     timeout_secs: u64,
@@ -4228,7 +4431,7 @@ async fn read_packet_guarded<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let future = read_packet_with_keepalive(stream, secret, single_connect, deadline, peer);
+    let future = read_packet_with_keepalive(stream, transport, single_connect, deadline, peer);
     let result = if timeout_secs > 0 && !single_connect.active {
         match timeout(Duration::from_secs(timeout_secs), future).await {
             Ok(r) => r,
@@ -4247,10 +4450,187 @@ where
             Ok(None)
         }
         Err(e) => {
-            handle_packet_read_error(e, peer)?;
+            if let Some(refused) = e.downcast_ref::<UnencryptedFlagMissing>() {
+                refuse_unflagged_packet(stream, &refused.header, peer).await;
+            } else {
+                handle_packet_read_error(e, peer)?;
+            }
             Ok(None)
         }
     }
+}
+
+/// Time limit for the whole refusal of a packet: reply, shutdown and discard.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(2);
+/// Most input that is discarded after a refusal, the largest body that the server
+/// accepts in a packet.
+const REFUSAL_DRAIN_LIMIT: u64 = 65_535;
+/// Text of the ERROR reply. It holds nothing that the peer sent.
+const UNFLAGGED_MESSAGE: &str = "TAC_PLUS_UNENCRYPTED_FLAG is required over TLS";
+
+/// Kind of reply to a TLS packet without `TAC_PLUS_UNENCRYPTED_FLAG`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusalReply {
+    Authen,
+    Author,
+    Acct,
+    /// Header only, for a packet type that has no ERROR status.
+    HeaderOnly,
+    /// No reply is possible.
+    Silent,
+}
+
+impl RefusalReply {
+    fn for_request(header: &Header) -> Self {
+        // RFC 8907 §4.1: the server sends even sequence numbers only and must not
+        // wrap, so an even number or 255 has no valid answer. Another major
+        // version is not a protocol that this server can answer in.
+        let answerable = header.version >> 4 == VERSION >> 4
+            && header.seq_no % 2 == 1
+            && header.seq_no != u8::MAX;
+        match header.packet_type {
+            _ if !answerable => Self::Silent,
+            TYPE_AUTHEN => Self::Authen,
+            TYPE_AUTHOR => Self::Author,
+            TYPE_ACCT => Self::Acct,
+            _ => Self::HeaderOnly,
+        }
+    }
+
+    /// Name of the reply in the audit record.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Authen => "authen",
+            Self::Author => "author",
+            Self::Acct => "acct",
+            Self::HeaderOnly => "header",
+            Self::Silent => "none",
+        }
+    }
+}
+
+/// Refuse a packet that arrived over TLS without `TAC_PLUS_UNENCRYPTED_FLAG`.
+///
+/// RFC 9887 §4: the server returns an ERROR of the packet's type with the flag
+/// set and terminates the session. The caller closes the whole connection, since
+/// RFC 8907 §4.4 allows no new session after such an error. The body was not
+/// read, so there is no user to record.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | AU-2/AU-3/AU-12 | Audit Events | Records peer, session, type and reply before the reply |
+/// | SC-5 | Denial of Service Protection | One time limit and a limit on discarded input |
+/// | SI-11 | Error Handling | Fixed reply text without peer input |
+async fn refuse_unflagged_packet<S>(stream: &mut S, header: &Header, peer: &str)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let reply = RefusalReply::for_request(header);
+    warn!(peer = %peer, session = header.session_id, packet_type = header.packet_type,
+        seq = header.seq_no, "TLS packet without TAC_PLUS_UNENCRYPTED_FLAG refused");
+    audit_event(
+        "packet_refused",
+        peer,
+        "",
+        header.session_id,
+        "error",
+        "unencrypted-flag-missing",
+        &format!(
+            "type={};seq={};reply={}",
+            header.packet_type,
+            header.seq_no,
+            reply.label()
+        ),
+    );
+    let refusal = async {
+        write_unflagged_error(stream, header, reply).await?;
+        stream.shutdown().await.context("shutting down")?;
+        // Closing with unread input can reset the connection, and a reset can
+        // destroy the reply before the peer has read it.
+        tokio::io::copy(
+            &mut stream.take(REFUSAL_DRAIN_LIMIT),
+            &mut tokio::io::sink(),
+        )
+        .await
+        .context("discarding input")
+    };
+    match timeout(REFUSAL_TIMEOUT, refusal).await {
+        Ok(Ok(discarded)) => debug!(peer = %peer, discarded, "refused connection closed"),
+        Ok(Err(err)) => debug!(peer = %peer, error = %err, "refusal reply not completed"),
+        Err(_) => debug!(peer = %peer, "refusal reply timed out"),
+    }
+}
+
+/// Write the ERROR reply for a TLS packet without `TAC_PLUS_UNENCRYPTED_FLAG`.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SI-11 | Error Handling | Fixed reply text without peer input |
+async fn write_unflagged_error<S>(
+    stream: &mut S,
+    header: &Header,
+    reply: RefusalReply,
+) -> Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    // RFC 8907 §4.4: no further session is accepted, so the reply does not offer
+    // single-connect. The writers add TAC_PLUS_UNENCRYPTED_FLAG for TLS.
+    let request = Header {
+        flags: 0,
+        ..header.clone()
+    };
+    let server_msg = UNFLAGGED_MESSAGE.to_string();
+    match reply {
+        RefusalReply::Silent => Ok(()),
+        RefusalReply::Authen => {
+            let body = AuthenReply {
+                status: AUTHEN_STATUS_ERROR,
+                flags: 0,
+                server_msg,
+                server_msg_raw: Vec::new(),
+                data: Vec::new(),
+            };
+            write_authen_reply(stream, &request, &body, Transport::Tls).await
+        }
+        RefusalReply::Author => {
+            let body = AuthorizationResponse {
+                status: AUTHOR_STATUS_ERROR,
+                server_msg,
+                data: String::new(),
+                args: Vec::new(),
+            };
+            write_author_response(stream, &request, &body, Transport::Tls).await
+        }
+        RefusalReply::Acct => {
+            let body = AccountingResponse {
+                status: ACCT_STATUS_ERROR,
+                server_msg,
+                data: String::new(),
+                args: Vec::new(),
+            };
+            write_accounting_response(stream, &request, &body, Transport::Tls).await
+        }
+        RefusalReply::HeaderOnly => write_header_only_error(stream, &request).await,
+    }
+}
+
+/// Write the error reply for a packet type without an ERROR status.
+///
+/// RFC 8907 §3.6: it has the header of the request, the next sequence number and
+/// a length of zero. RFC 9887 §4: the flag is set, as in every packet over TLS.
+async fn write_header_only_error<S>(stream: &mut S, request: &Header) -> Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let mut header = request.response(0)?;
+    header.flags = FLAG_UNENCRYPTED;
+    usg_tacacs_proto::header::write_header(stream, &header).await?;
+    stream.flush().await.context("flushing header-only error")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4270,7 +4650,7 @@ async fn connection_loop<S>(
     username_limiter: &Arc<crate::username_limiter::UsernameRateLimiter>,
     ip_limiter: &Arc<crate::ip_limiter::IpRateLimiter>,
     ascii_cfg: &AsciiConfig,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
     peer: &str,
     single_connect_idle_secs: u64,
     single_connect_keepalive_secs: u64,
@@ -4285,7 +4665,7 @@ where
             calculate_keepalive_deadline(single_connect_idle_secs, single_connect_keepalive_secs);
         let Some(packet) = read_packet_guarded(
             stream,
-            secret,
+            transport,
             single_connect,
             deadline,
             packet_read_timeout_secs,
@@ -4311,11 +4691,14 @@ where
             username_limiter,
             ip_limiter,
             ascii_cfg,
-            secret,
+            transport,
             peer,
             jit,
         )
         .await;
+        if let Err(err) = &ctrl {
+            warn!(error = %format_args!("{err:#}"), peer = %peer, "reply failed; closing connection");
+        }
         if matches!(ctrl, Ok(LoopControl::Break) | Err(_)) {
             break;
         }
@@ -4327,7 +4710,23 @@ where
     Ok(())
 }
 
+/// Authenticator for a JIT-managed NAD, or `None` for any other peer.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | IA-2 | Identification and Authentication | Selects lease-only login for the identity of the listener |
+fn jit_authenticator(auth_ctx: &AuthContext) -> Option<JitNadAuthenticator> {
+    let store = auth_ctx.jit_lease_store.clone()?;
+    let nad_identity = auth_ctx.jit_nad_identity.clone()?;
+    Some(JitNadAuthenticator::new(store, nad_identity))
+}
+
 /// Handle a single TACACS+ connection.
+///
+/// `transport` comes from the listener that accepted the connection and holds
+/// for its whole life.
 ///
 /// # NIST Controls
 ///
@@ -4343,6 +4742,7 @@ async fn handle_connection<S>(
     conn_cfg: &ConnectionConfig,
     _guard: ConnGuard,
     registry: Arc<SessionRegistry>,
+    transport: Transport<'_>,
 ) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -4352,31 +4752,9 @@ where
         return Ok(()); // Session limit exceeded, already logged
     }
     let peer = peer_addr.to_string();
-
-    // Extract references for convenience
-    let policy = &auth_ctx.policy;
-    let secret = &auth_ctx.secret;
-    let credentials = &auth_ctx.credentials;
-    let ldap = &auth_ctx.ldap;
-    let icam = &auth_ctx.icam;
-    let device_flow = &auth_ctx.device_flow;
-    let jit = match (
-        auth_ctx.jit_lease_store.clone(),
-        auth_ctx.jit_nad_identity.clone(),
-    ) {
-        (Some(store), Some(nad_identity)) => Some(JitNadAuthenticator::new(store, nad_identity)),
-        _ => None,
-    };
-    let username_limiter = auth_ctx.username_limiter.clone();
-    let ip_limiter = auth_ctx.ip_limiter.clone();
+    let jit = jit_authenticator(&auth_ctx);
     // Audit HMAC key is initialized once at startup in run_server (AU-9), not
     // per-connection, so the first conn_open event is already signed.
-    let single_connect_idle_secs = conn_cfg.single_connect_idle_secs;
-    let single_connect_keepalive_secs = conn_cfg.single_connect_keepalive_secs;
-    let packet_read_timeout_secs = conn_cfg.packet_read_timeout_secs;
-    let ascii_cfg = &conn_cfg.ascii;
-
-    use std::collections::HashMap;
     let mut auth_states: HashMap<u32, AuthSessionState> = HashMap::new();
     let mut single_connect = SingleConnectState::default();
     let mut task_tracker = TaskIdTracker::default();
@@ -4388,19 +4766,19 @@ where
         &mut single_connect,
         &mut task_tracker,
         &registry,
-        policy,
-        credentials,
-        ldap,
-        icam,
-        device_flow,
-        &username_limiter,
-        &ip_limiter,
-        ascii_cfg,
-        secret.as_deref().map(|s| s.as_slice()),
+        &auth_ctx.policy,
+        &auth_ctx.credentials,
+        &auth_ctx.ldap,
+        &auth_ctx.icam,
+        &auth_ctx.device_flow,
+        &auth_ctx.username_limiter,
+        &auth_ctx.ip_limiter,
+        &conn_cfg.ascii,
+        transport,
         &peer,
-        single_connect_idle_secs,
-        single_connect_keepalive_secs,
-        packet_read_timeout_secs,
+        conn_cfg.single_connect_idle_secs,
+        conn_cfg.single_connect_keepalive_secs,
+        conn_cfg.packet_read_timeout_secs,
         jit.as_ref(),
     )
     .await?;
@@ -4529,53 +4907,75 @@ fn update_certificate_metrics(cert_path: &PathBuf) {
     }
 }
 
+/// Pause before a failed certificate reload is tried again.
+const CERTIFICATE_RELOAD_RETRY: Duration = Duration::from_secs(60);
+
+/// Reload the TLS certificates on request, and try again until it succeeds.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-17 | PKI Certificates | A failed reload does not keep the old certificate until it expires |
 pub async fn watch_certificate_changes(
-    mut reload_rx: tokio::sync::mpsc::Receiver<CertificateReloadRequest>,
+    reload_rx: tokio::sync::mpsc::Receiver<CertificateReloadRequest>,
     tls_acceptor: Arc<RwLock<TlsAcceptor>>,
 ) {
     info!("certificate reload watcher started");
+    reload_certificates(reload_rx, tls_acceptor, CERTIFICATE_RELOAD_RETRY).await;
+    info!("certificate reload watcher stopped");
+}
 
-    while let Some(request) = reload_rx.recv().await {
-        match request {
-            CertificateReloadRequest::FromFiles {
-                cert_path,
-                key_path,
-                client_ca_path,
-                extra_trust_roots,
-            } => {
-                match build_tls_config(&cert_path, &key_path, &client_ca_path, &extra_trust_roots) {
-                    Ok(new_config) => {
-                        *tls_acceptor.write().await = TlsAcceptor::from(Arc::new(new_config));
-                        crate::metrics::metrics()
-                            .certificate_renewal_total
-                            .with_label_values(&["success", "reload"])
-                            .inc();
+async fn reload_certificates(
+    mut reload_rx: tokio::sync::mpsc::Receiver<CertificateReloadRequest>,
+    tls_acceptor: Arc<RwLock<TlsAcceptor>>,
+    retry: Duration,
+) {
+    let mut failed = None;
+    loop {
+        let request = tokio::select! {
+            request = reload_rx.recv() => request,
+            () = tokio::time::sleep(retry), if failed.is_some() => failed.take(),
+        };
+        let Some(request) = request else { break };
+        // A newer request replaces a failed one, because both read the same files.
+        failed = (!reload_certificate(&request, &tls_acceptor).await).then_some(request);
+    }
+}
 
-                        // Update certificate expiration metrics
-                        update_certificate_metrics(&cert_path);
-
-                        info!(
-                            cert_path = ?cert_path,
-                            "TLS certificates reloaded successfully"
-                        );
-                    }
-                    Err(err) => {
-                        crate::metrics::metrics()
-                            .certificate_renewal_total
-                            .with_label_values(&["failure", "reload"])
-                            .inc();
-                        warn!(
-                            error = %err,
-                            cert_path = ?cert_path,
-                            "failed to reload TLS certificates"
-                        );
-                    }
-                }
-            }
+/// Load the certificates of the request. Returns whether they are in use now.
+async fn reload_certificate(
+    request: &CertificateReloadRequest,
+    tls_acceptor: &RwLock<TlsAcceptor>,
+) -> bool {
+    let CertificateReloadRequest::FromFiles {
+        cert_path,
+        key_path,
+        client_ca_path,
+        extra_trust_roots,
+    } = request;
+    let config = build_tls_config(cert_path, key_path, client_ca_path, extra_trust_roots);
+    let result = if config.is_ok() { "success" } else { "failure" };
+    crate::metrics::metrics()
+        .certificate_renewal_total
+        .with_label_values(&[result, "reload"])
+        .inc();
+    match config {
+        Ok(config) => {
+            *tls_acceptor.write().await = TlsAcceptor::from(Arc::new(config));
+            update_certificate_metrics(cert_path);
+            info!(cert_path = ?cert_path, "TLS certificates reloaded successfully");
+            true
+        }
+        Err(err) => {
+            warn!(
+                error = %format!("{err:#}"),
+                cert_path = ?cert_path,
+                "failed to reload TLS certificates; trying again"
+            );
+            false
         }
     }
-
-    info!("certificate reload watcher stopped");
 }
 
 /// Update policy metrics after successful reload.
@@ -4927,6 +5327,17 @@ mod lockout_message_tests {
         assert_eq!(r.server_msg, "locked out");
     }
 
+    /// A policy with an empty failure message removes the lockout text too.
+    #[test]
+    fn empty_failure_message_masks_lockout_with_no_text() {
+        for text in ["authentication locked out", ""] {
+            let mut r = fail(text);
+            sanitize_locked_out_message(&mut r, "");
+            assert_eq!(r.status, AUTHEN_STATUS_FAIL);
+            assert_eq!(r.server_msg, "");
+        }
+    }
+
     #[test]
     fn parse_peer_ip_handles_v4_v6_and_mapped() {
         assert_eq!(
@@ -4970,6 +5381,41 @@ mod acct_semantics_tests {
         let req = AccountingRequest::builder(123, ACCT_FLAG_STOP).with_service("shell");
         let err = validate_accounting_semantics(&req).unwrap_err();
         assert!(err.contains("task_id"));
+    }
+
+    /// RFC 8907 §8.3: no assumptions about the format of a task_id. The other
+    /// numeric attributes are still checked.
+    #[test]
+    fn task_id_of_any_format_passes_semantics() {
+        for task_id in ["e2e-42", "0x2A", "4294967296", ""] {
+            let req = AccountingRequest::builder(123, ACCT_FLAG_STOP)
+                .with_service("shell")
+                .with_task_id(task_id);
+            assert_eq!(validate_accounting_semantics(&req), Ok(()), "{task_id}");
+            let bad = req.add_arg("elapsed_time=soon".to_string());
+            assert!(validate_accounting_semantics(&bad).is_err());
+        }
+    }
+
+    /// A task_id that is not a number is tracked like any other.
+    #[test]
+    fn reuse_of_a_text_task_id_is_detected() {
+        let mut tracker = TaskIdTracker::default();
+        let request = |flags| {
+            AccountingRequest::builder(123, flags)
+                .with_service("shell")
+                .with_task_id("e2e-42")
+        };
+        let peer = "192.0.2.7:49";
+        assert!(track_task_id(&mut tracker, &request(ACCT_FLAG_START), peer).is_ok());
+        assert!(track_task_id(&mut tracker, &request(ACCT_FLAG_START), peer).is_err());
+        assert!(track_task_id(&mut tracker, &request(ACCT_FLAG_STOP), peer).is_ok());
+        assert!(track_task_id(&mut tracker, &request(ACCT_FLAG_START), peer).is_ok());
+
+        // An empty value names no task, so it is never a reuse.
+        let empty = request(ACCT_FLAG_START).with_task_id("");
+        assert!(track_task_id(&mut tracker, &empty, peer).is_ok());
+        assert!(track_task_id(&mut tracker, &empty, peer).is_ok());
     }
 
     // ============ Vendor-service (PaloAlto) authorization ============
@@ -5272,5 +5718,299 @@ mod authz_response_format_tests {
             resp.data.contains("groups=netops"),
             "data must record resolved groups"
         );
+    }
+}
+
+#[cfg(test)]
+mod unflagged_refusal_tests {
+    use super::*;
+
+    fn request(version: u8, packet_type: u8, seq_no: u8) -> Header {
+        Header {
+            version,
+            packet_type,
+            seq_no,
+            flags: usg_tacacs_proto::FLAG_SINGLE_CONNECT,
+            session_id: 42,
+            length: u32::MAX,
+        }
+    }
+
+    /// Send only a header over the TLS transport and return all that comes back.
+    async fn refused_with(header: &Header) -> Vec<u8> {
+        let (mut client, mut server) = tokio::io::duplex(1024);
+        usg_tacacs_proto::header::write_header(&mut client, header)
+            .await
+            .unwrap();
+        let served = async {
+            let state = SingleConnectState::default();
+            let read =
+                read_packet_guarded(&mut server, Transport::Tls, &state, 0, 5, "192.0.2.1:9");
+            assert!(read.await.unwrap().is_none());
+            drop(server);
+        };
+        let mut reply = Vec::new();
+        let received = async {
+            client.read_to_end(&mut reply).await.unwrap();
+            drop(client);
+        };
+        tokio::join!(served, received);
+        reply
+    }
+
+    #[tokio::test]
+    async fn reply_has_the_error_status_of_the_packet_type() {
+        for (packet_type, seq_no, status_offset, status) in [
+            (TYPE_AUTHEN, 1, 12, AUTHEN_STATUS_ERROR),
+            (TYPE_AUTHEN, 3, 12, AUTHEN_STATUS_ERROR),
+            (TYPE_AUTHEN, 253, 12, AUTHEN_STATUS_ERROR),
+            (TYPE_AUTHOR, 1, 12, AUTHOR_STATUS_ERROR),
+            (TYPE_ACCT, 1, 16, ACCT_STATUS_ERROR),
+        ] {
+            let reply = refused_with(&request(VERSION, packet_type, seq_no)).await;
+            // The flag is set and the single-connect bit is not.
+            assert_eq!(
+                reply[..8],
+                [VERSION, packet_type, seq_no + 1, 0x01, 0, 0, 0, 42]
+            );
+            assert_eq!(reply[status_offset], status);
+        }
+    }
+
+    #[tokio::test]
+    async fn reply_is_header_only_for_types_without_an_error_status() {
+        for packet_type in [usg_tacacs_proto::TYPE_CAPABILITY, 9] {
+            let reply = refused_with(&request(VERSION, packet_type, 1)).await;
+            assert_eq!(
+                reply,
+                [VERSION, packet_type, 2, 0x01, 0, 0, 0, 42, 0, 0, 0, 0]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn no_reply_where_none_is_valid() {
+        for (version, seq_no) in [(VERSION, 0), (VERSION, 2), (VERSION, 255), (0xD0, 1)] {
+            let reply = refused_with(&request(version, TYPE_AUTHEN, seq_no)).await;
+            assert!(reply.is_empty(), "version {version:#x} seq {seq_no}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod legacy_nad_source_tests {
+    use super::*;
+
+    /// A source without a secret gets none, so no transport can be built for it.
+    #[test]
+    fn secret_comes_from_the_source_or_from_the_only_shared_one() {
+        let known: IpAddr = "192.0.2.10".parse().unwrap();
+        let unknown: IpAddr = "192.0.2.11".parse().unwrap();
+        let own = Arc::new(NadSecret::from(b"per-nad-secret".to_vec()));
+        let shared = Arc::new(NadSecret::from(b"shared-secret".to_vec()));
+        let mut sources = LegacyNadSources {
+            secrets: Arc::new(HashMap::from([(known, own.clone())])),
+            jit_identities: Arc::new(HashMap::new()),
+            runtime_nads: None,
+        };
+        assert_eq!(sources.lookup(known, Some(&shared)).0, Some(own));
+        assert_eq!(sources.lookup(unknown, Some(&shared)).0, None);
+
+        sources.secrets = Arc::new(HashMap::new());
+        assert_eq!(sources.lookup(known, Some(&shared)).0, Some(shared));
+        assert_eq!(sources.lookup(known, None).0, None);
+    }
+}
+
+#[cfg(test)]
+mod reply_limit_tests {
+    use super::*;
+    use crate::jit_lease_store::tests::test_connection_config;
+    use crate::transport_flag_tests::{FLAGGED, auth_context, packet, requests};
+
+    /// Send one request, never read the reply, and wait for the end of the connection.
+    async fn serve_peer_that_does_not_read(request: Vec<u8>) -> Duration {
+        // Smaller than any reply, so the server cannot finish its write.
+        let (mut client, server) = tokio::io::duplex(8);
+        let conn_cfg = test_connection_config();
+        let peer: SocketAddr = "192.0.2.1:49".parse().unwrap();
+        let guard = conn_cfg.conn_limiter.try_acquire(peer.ip()).await.unwrap();
+        let registry = Arc::new(SessionRegistry::new());
+        let begin = tokio::time::Instant::now();
+        let served = handle_connection(
+            server,
+            peer,
+            auth_context(),
+            &conn_cfg,
+            guard,
+            registry.clone(),
+            Transport::Tls,
+        );
+        let sent = client.write_all(&request);
+        let both = async { tokio::join!(served, sent) };
+        let ended = timeout(Duration::from_secs(120), both).await;
+        let (result, sent) = ended.expect("the reply has no time limit");
+        result.unwrap();
+        sent.unwrap();
+        assert_eq!(registry.session_count().await, 0);
+        begin.elapsed()
+    }
+
+    /// The clock is paused, so it moves only when every task waits for a timer.
+    #[tokio::test(start_paused = true)]
+    async fn peer_that_does_not_read_is_dropped() {
+        let capability = (
+            usg_tacacs_proto::TYPE_CAPABILITY,
+            vec![1, CAPABILITY_FLAG_REQUEST, 0, 9, 0, 0, 0, 1],
+        );
+        let valid = requests().map(|(kind, body, _, _)| (kind, body));
+        for (kind, body) in valid.into_iter().chain([capability]) {
+            let request = packet(kind, 1, FLAGGED, &body);
+            let elapsed = serve_peer_that_does_not_read(request).await;
+            assert_eq!(elapsed.as_secs(), 10, "packet type {kind}");
+        }
+    }
+
+    /// ERROR replies have the same limit: here to a PAP login without a
+    /// password.
+    #[tokio::test(start_paused = true)]
+    async fn error_reply_has_the_same_limit() {
+        let (kind, mut body, _, _) = requests()[0].clone();
+        let password_length = usize::from(std::mem::take(&mut body[7]));
+        body.truncate(body.len() - password_length);
+        let elapsed = serve_peer_that_does_not_read(packet(kind, 1, FLAGGED, &body)).await;
+        assert_eq!(elapsed.as_secs(), 10);
+    }
+}
+
+#[cfg(test)]
+mod conn_limiter_tests {
+    use super::*;
+
+    /// Drop a guard and let the task that frees its slot run.
+    async fn close(guard: ConnGuard) {
+        drop(guard);
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test]
+    async fn address_is_forgotten_with_its_last_connection() {
+        let limiter = ConnLimiter::new(2);
+        let ip: IpAddr = "192.0.2.10".parse().unwrap();
+        let first = limiter.try_acquire(ip).await.unwrap();
+        let second = limiter.try_acquire(ip).await.unwrap();
+        assert!(limiter.try_acquire(ip).await.is_none());
+
+        close(first).await;
+        assert_eq!(limiter.counts.lock().await.get(&ip), Some(&1));
+        let third = limiter.try_acquire(ip).await.unwrap();
+        assert!(limiter.try_acquire(ip).await.is_none());
+
+        close(second).await;
+        close(third).await;
+        assert!(limiter.counts.lock().await.is_empty());
+        assert!(limiter.try_acquire(ip).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn no_address_is_kept_without_a_limit() {
+        let limiter = ConnLimiter::new(0);
+        let guard = limiter.try_acquire("192.0.2.10".parse().unwrap()).await;
+        close(guard.unwrap()).await;
+        assert!(limiter.counts.lock().await.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod certificate_admission_tests {
+    use super::*;
+
+    const ACTIVE: &str = "router-a.example.mil";
+    const INACTIVE: &str = "router-b.example.mil";
+    const LISTED: &str = "router-c.example.mil";
+
+    /// A certificate can have several names. One of an inactive NAD refuses it, one of
+    /// an active NAD admits it, and the order of the names has no effect.
+    #[test]
+    fn each_name_of_a_certificate_counts() {
+        let identity = NadIdentity::parse(ACTIVE).unwrap();
+        let snapshot = RuntimeNadSnapshot {
+            legacy_secrets: Arc::default(),
+            legacy_identities: Arc::default(),
+            tls_identities: Arc::new(HashMap::from([(ACTIVE.to_owned(), identity)])),
+            inactive_certificates: Arc::new(HashSet::from([INACTIVE.to_owned()])),
+            statuses: Arc::default(),
+            reconciled_at: time::OffsetDateTime::now_utc(),
+        };
+        let listed = [LISTED.to_owned()];
+        for (names, admitted) in [
+            ([LISTED, "other.example.mil"], true),
+            ([INACTIVE, "other.example.mil"], false),
+            ([INACTIVE, LISTED], false),
+            ([INACTIVE, ACTIVE], true),
+        ] {
+            let mut names = names.map(str::to_owned);
+            for (cn, san) in [(&listed[..], &[][..]), (&[][..], &listed[..])] {
+                for _ in 0..2 {
+                    names.reverse();
+                    let checked = check_cert_names_allowed(&names, cn, san, Some(&snapshot));
+                    assert_eq!(checked.is_ok(), admitted, "{names:?}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod certificate_reload_tests {
+    use super::*;
+
+    /// Certificate and key of a self-signed certificate in PEM.
+    fn pair() -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["tacacs-01".to_owned()]).unwrap();
+        (params.self_signed(&key).unwrap().pem(), key.serialize_pem())
+    }
+
+    /// Without the retry, the listener serves the old certificate until it expires.
+    #[tokio::test]
+    async fn a_failed_reload_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let (cert, key) = pair();
+        std::fs::write(path("c.pem"), &cert).unwrap();
+        std::fs::write(path("ca.pem"), &cert).unwrap();
+        std::fs::write(path("k.pem"), &key).unwrap();
+        let old = build_tls_config(&path("c.pem"), &path("k.pem"), &path("ca.pem"), &[]).unwrap();
+        let old = Arc::new(old);
+        let acceptor = Arc::new(RwLock::new(TlsAcceptor::from(old.clone())));
+        let (cert, key) = pair();
+        std::fs::write(path("k.pem"), &key).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        let retry = Duration::from_millis(20);
+        let watcher = tokio::spawn(reload_certificates(rx, acceptor.clone(), retry));
+
+        tx.send(CertificateReloadRequest::FromFiles {
+            cert_path: path("c.pem"),
+            key_path: path("k.pem"),
+            client_ca_path: path("ca.pem"),
+            extra_trust_roots: vec![],
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(Arc::ptr_eq(acceptor.read().await.config(), &old));
+
+        std::fs::write(path("c.pem"), &cert).unwrap();
+        let reloaded = async {
+            while Arc::ptr_eq(acceptor.read().await.config(), &old) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), reloaded)
+            .await
+            .unwrap();
+        drop(tx);
+        watcher.await.unwrap();
     }
 }

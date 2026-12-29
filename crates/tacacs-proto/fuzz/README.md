@@ -24,7 +24,7 @@ Fuzzes MD5-based body obfuscation through the public packet I/O API.
 **Coverage:**
 - Encryption/decryption roundtrip verification
 - Secret validation (minimum 8 bytes)
-- UNENCRYPTED flag handling
+- UNENCRYPTED flag handling: refused on the legacy transport, required over TLS
 - Empty body handling
 - Multi-block body handling (>16 bytes)
 

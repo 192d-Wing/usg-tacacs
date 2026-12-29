@@ -59,10 +59,6 @@
       },
       "default": []
     },
-    "forbid_unencrypted": {
-      "type": "boolean",
-      "default": true
-    },
     "tls_psk": {
       "type": [
         "string",

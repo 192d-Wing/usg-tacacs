@@ -63,7 +63,7 @@ enabling an authentication fallback. Use the approved break-glass procedure.
 ## NAD operations
 
 Use the [NAD lifecycle runbook](nad-lifecycle.md) for creation, change,
-rotation, disablement, and deletion. The critical rules are:
+rotation, and retirement. The critical rules are:
 
 - Never reuse a shared secret between legacy NADs.
 - Never submit the secret value to the Management API.
@@ -82,6 +82,14 @@ order unless the release notes specify otherwise:
 4. Upgrade one data-plane role at a time.
 5. Run a synthetic test against every enabled transport.
 6. Observe error rates and audit continuity for the approved soak period.
+
+An upgrade of the TLS workload from 0.83.0 or earlier must include every host
+with the OpenSSH helpers in the same window, because mixed versions deny logins.
+Follow [the upgrade steps](../tls.md#upgrading-from-0830-or-earlier).
+
+With the JIT lease store, remove a shared secret before the upgrade from 0.83.0 or
+earlier; the server does not start with both. Follow
+[the upgrade steps](../admin/jit-leases.md#upgrading-from-0830-or-earlier).
 
 Application rollback must not automatically reverse a database migration.
 Retain forensic tables and JIT rows. If the previous binary is not compatible

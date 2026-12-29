@@ -106,6 +106,13 @@
 //! body obfuscation. The shared secret parameter used by legacy implementations
 //! is not used - TLS provides all cryptographic protection.
 //!
+//! Every packet therefore carries `TAC_PLUS_UNENCRYPTED_FLAG`, as RFC 9887
+//! section 4 requires. A reply without it ends the connection with an
+//! [`UnencryptedFlagMissing`] error. Treat that error as a failed login (FAIL), not
+//! as an unreachable server: it is no reason to try another method (RFC 8907
+//! section 10.5.2). Servers that refuse the flag over TLS, such
+//! as usg-tacacs-server up to 0.83, do not work with this client.
+//!
 //! # NIST SP 800-53 Compliance
 //!
 //! This implementation supports the following security controls:
@@ -128,6 +135,7 @@ mod acct;
 mod authen;
 mod author;
 mod client;
+mod packet;
 mod tls;
 
 // Re-export main types
@@ -135,7 +143,12 @@ pub use acct::AcctResult;
 pub use authen::{ACTION_ENABLE, ACTION_LOGIN, AuthenResult, SERVICE_ENABLE, SERVICE_LOGIN};
 pub use author::AuthorResult;
 pub use client::{DEFAULT_PORT, Session, TacacsClient};
+pub use packet::FieldTooLong;
 pub use tls::{TlsClientConfig, TlsClientConfigBuilder};
+
+// Lets a caller tell a refused reply, which counts as FAIL, from other errors
+// with `downcast_ref`
+pub use usg_tacacs_proto::{Header, UnencryptedFlagMissing};
 
 // Re-export accounting flags for custom accounting
 pub use usg_tacacs_proto::{ACCT_FLAG_START, ACCT_FLAG_STOP, ACCT_FLAG_WATCHDOG};

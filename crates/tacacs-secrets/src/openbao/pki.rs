@@ -1,4 +1,10 @@
 //! PKI secrets engine client for certificate management.
+//!
+//! # NIST SP 800-53 Rev. 5 Security Controls
+//!
+//! | Control | Family | Status | Validated | Primary Functions |
+//! |---------|--------|--------|-----------|-------------------|
+//! | SC-12 | System and Communications Protection | Implemented | 2026-12-29 | `CertificateBundle` Debug |
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -18,7 +24,7 @@ pub struct PkiClient {
 }
 
 /// A certificate bundle returned from PKI issuance.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CertificateBundle {
     /// The issued certificate in PEM format.
     pub certificate: String,
@@ -39,6 +45,23 @@ pub struct CertificateBundle {
     /// Certificate expiration time.
     #[serde(with = "time::serde::rfc3339::option", default)]
     pub expiration: Option<OffsetDateTime>,
+}
+
+/// Leaves out the private key.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | SC-12 | Cryptographic Key Management | Keeps the key out of debug and log output |
+impl std::fmt::Debug for CertificateBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertificateBundle")
+            .field("serial_number", &self.serial_number)
+            .field("expiration", &self.expiration)
+            .field("private_key", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl CertificateBundle {
@@ -166,7 +189,7 @@ impl PkiClient {
 }
 
 /// PKI issue response from OpenBao.
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct IssueResponse {
     pub certificate: String,
     pub private_key: String,
@@ -197,6 +220,19 @@ impl From<IssueResponse> for CertificateBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_leaves_out_the_key() {
+        let bundle = CertificateBundle {
+            certificate: String::new(),
+            private_key: "key-1".to_string(),
+            issuing_ca: String::new(),
+            ca_chain: vec![],
+            serial_number: "01".to_string(),
+            expiration: None,
+        };
+        assert!(!format!("{bundle:?}").contains("key-1"));
+    }
 
     #[test]
     fn test_issue_path() {

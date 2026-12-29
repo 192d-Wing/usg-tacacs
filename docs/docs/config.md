@@ -98,7 +98,9 @@ nads:
 ```
 
 `secretFile` is an absolute path inside the container containing only that
-NAD's secret. A TLS NAD requires at least one certificate identity. Declaring
+NAD's secret. A TLS NAD requires at least one certificate identity. List every
+name of its certificate: the common name and each DNS, URI, and IP address entry of
+the subject alternative name. Declaring
 `mode: tls` does not make a device TLS-capable; verify vendor/platform support
 and packet-level behavior before enabling the TLS role.
 
@@ -165,6 +167,12 @@ jit:
 ```
 
 All paths are absolute. `maximumTtlSeconds` must be 1 through 900.
+
+The server needs the `jit` block in every role, and at least one entry in `nads`. It
+does not start without them, and `usg-tacacs-config-check` does not report that they
+are missing. Short examples on this page leave `jit` out. The server also does not
+start if `--secret` or `TACACS_SECRET` is set together with `jit`. See
+[JIT password leases](admin/jit-leases.md).
 
 ## Validation
 

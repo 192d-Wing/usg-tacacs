@@ -60,8 +60,9 @@
 //! # Exit Codes
 //!
 //! - 0: Authentication successful (PAM_SUCCESS)
-//! - 1: Authentication failed (PAM_AUTH_ERR)
-//! - 2: Service unavailable (PAM_AUTHINFO_UNAVAIL)
+//! - 1: Authentication failed (PAM_AUTH_ERR), also when the server's reply lacks
+//!   `TAC_PLUS_UNENCRYPTED_FLAG`, or the user name or password is too long to send
+//! - 2: Service unavailable (PAM_AUTHINFO_UNAVAIL), also when `--timeout` is reached
 //! - 3: User unknown (PAM_USER_UNKNOWN)
 //!
 //! # NIST SP 800-53 Security Controls
@@ -89,7 +90,10 @@ use clap::Parser;
 use std::io::{self, BufRead};
 use std::process::ExitCode;
 use tracing::{debug, error, info, warn};
-use usg_tacacs_openssh::{authenticate_pap, authorize_ssh_session, connect};
+use usg_tacacs_client_tls::{FieldTooLong, UnencryptedFlagMissing};
+use usg_tacacs_openssh::{
+    Config, authenticate_pap, authorize_ssh_session, connect, init_logging, parse_args,
+};
 
 /// PAM authentication helper for TACACS+
 #[derive(Parser, Debug)]
@@ -120,15 +124,10 @@ mod exit_codes {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = Args::parse();
+    let args: Args = parse_args();
 
     // Initialize logging
-    if args.debug {
-        tracing_subscriber::fmt()
-            .with_writer(std::io::stderr)
-            .with_max_level(tracing::Level::DEBUG)
-            .init();
-    }
+    init_logging(args.debug);
 
     match run(&args).await {
         Ok(true) => {
@@ -141,8 +140,28 @@ async fn main() -> ExitCode {
         }
         Err(e) => {
             error!("authentication error: {:#}", e);
-            ExitCode::from(exit_codes::PAM_AUTHINFO_UNAVAIL)
+            ExitCode::from(exit_code_for_error(&e))
         }
+    }
+}
+
+/// PAM exit code for an error that ended the authentication.
+///
+/// RFC 8907 §10.5.2: a reply with the wrong `TAC_PLUS_UNENCRYPTED_FLAG` counts as
+/// FAIL, so a caller that reads the exit code must not see "unavailable". Nor must it for
+/// input that is too long to send: the server is not at fault. A PAM
+/// stack must not depend on the difference: keep the module `required`, as in the
+/// example above, so that every code except 0 denies.
+///
+/// # NIST Controls
+/// - **IA-2 (Identification and Authentication)**: No error ends in success
+fn exit_code_for_error(err: &anyhow::Error) -> u8 {
+    let refused = err.downcast_ref::<UnencryptedFlagMissing>().is_some()
+        || err.downcast_ref::<FieldTooLong>().is_some();
+    if refused {
+        exit_codes::PAM_AUTH_ERR
+    } else {
+        exit_codes::PAM_AUTHINFO_UNAVAIL
     }
 }
 
@@ -160,20 +179,31 @@ async fn run(args: &Args) -> Result<bool> {
     let password = read_password_from_stdin()?;
 
     if password.is_empty() {
-        warn!(username = %username, "empty password provided");
+        warn!("empty password provided");
         return Ok(false);
     }
 
     // Resolve configuration
     let config = args.common.resolve()?;
+    log_in(&config, &username, &password, args.authorize).await
+}
 
+/// Authenticate a user, and authorize the session if `authorize` is set.
+///
+/// Every step has the time limit of the configuration; reaching it is an error,
+/// never a success.
+///
+/// # NIST Controls
+/// - **IA-2 (Identification and Authentication)**: Only a PASS from the server logs in
+/// - **AC-3 (Access Enforcement)**: Authorization after a PASS, if requested
+async fn log_in(config: &Config, username: &str, password: &str, authorize: bool) -> Result<bool> {
     // Connect to TACACS+ server
-    let mut client = connect(&config)
+    let mut client = connect(config)
         .await
         .context("failed to connect to TACACS+ server")?;
 
     // Authenticate
-    let auth_result = authenticate_pap(&mut client, &username, &password).await?;
+    let auth_result = authenticate_pap(&mut client, username, password).await?;
 
     if !auth_result {
         debug!(username = %username, "PAP authentication failed");
@@ -183,10 +213,10 @@ async fn run(args: &Args) -> Result<bool> {
     debug!(username = %username, "PAP authentication succeeded");
 
     // Optional authorization check
-    if args.authorize {
-        let authz_result = authorize_ssh_session(&mut client, &username).await?;
+    if authorize {
+        let authz_result = authorize_ssh_session(&mut client, username).await?;
         if !authz_result {
-            warn!(username = %username, "SSH authorization denied");
+            warn!("SSH authorization denied");
             return Ok(false);
         }
         debug!(username = %username, "SSH authorization granted");
@@ -219,13 +249,92 @@ fn read_password_from_stdin() -> Result<String> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+mod support;
+
+#[cfg(test)]
 mod tests {
+    use super::support::{Behaviour, LIMIT, scripted_server};
     use super::*;
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    use std::sync::LazyLock;
+
+    /// A new value for each run. The scripted server does not check it.
+    static PASSWORD: LazyLock<String> =
+        LazyLock::new(|| RandomState::new().build_hasher().finish().to_string());
 
     #[test]
     fn exit_codes_are_correct() {
         assert_eq!(exit_codes::PAM_SUCCESS, 0);
         assert_eq!(exit_codes::PAM_AUTH_ERR, 1);
         assert_eq!(exit_codes::PAM_AUTHINFO_UNAVAIL, 2);
+    }
+    #[test]
+    fn refused_reply_flag_is_an_authentication_failure() {
+        let header = usg_tacacs_client_tls::Header {
+            version: 0xC0,
+            packet_type: 0x01,
+            seq_no: 2,
+            flags: 0,
+            session_id: 1,
+            length: 6,
+        };
+        let err = anyhow::Error::from(UnencryptedFlagMissing { header }).context("PAP");
+        assert_eq!(exit_code_for_error(&err), exit_codes::PAM_AUTH_ERR);
+
+        let other = anyhow::anyhow!("connection refused");
+        assert_eq!(
+            exit_code_for_error(&other),
+            exit_codes::PAM_AUTHINFO_UNAVAIL
+        );
+    }
+
+    /// A server that stops answering at any step denies within the time limits.
+    #[tokio::test]
+    async fn silent_server_denies() {
+        for (behaviour, authorize) in [
+            (Behaviour::SilentBeforeTls, false),
+            (Behaviour::SilentAfterTls, false),
+            (Behaviour::SilentAfterFirstReply, true),
+        ] {
+            let (config, _server) = scripted_server(behaviour).await;
+            let login = tokio::time::timeout(LIMIT, log_in(&config, "alice", &PASSWORD, authorize));
+            let err = login.await.expect("no time limit").unwrap_err();
+            assert!(format!("{err:#}").contains("time limit"), "{err:#}");
+            assert_eq!(exit_code_for_error(&err), exit_codes::PAM_AUTHINFO_UNAVAIL);
+        }
+    }
+
+    /// The scripted PASS is a real one, so only the silence denies above.
+    #[tokio::test]
+    async fn pass_without_authorization_logs_in() {
+        let (config, _server) = scripted_server(Behaviour::SilentAfterFirstReply).await;
+        assert!(log_in(&config, "alice", &PASSWORD, false).await.unwrap());
+    }
+    /// The limit is for each step. A server that needs most of it every time still
+    /// logs the user in, although the whole run takes longer than one limit.
+    #[tokio::test]
+    async fn slow_server_logs_in() {
+        let delay = std::time::Duration::from_millis(1200);
+        let (mut config, _server) = scripted_server(Behaviour::Slow(delay)).await;
+        config.timeout_secs = 3;
+        let start = std::time::Instant::now();
+        assert!(log_in(&config, "alice", &PASSWORD, true).await.unwrap());
+        assert!(start.elapsed() > config.timeout().unwrap());
+    }
+
+    /// Input that does not fit its field denies, and the error does not repeat it.
+    #[tokio::test]
+    async fn over_long_input_denies() {
+        let long = "x".repeat(256);
+        for (user, password) in [("alice", long.as_str()), (&long, PASSWORD.as_str())] {
+            let (config, _server) =
+                scripted_server(Behaviour::Slow(std::time::Duration::ZERO)).await;
+            let login = log_in(&config, user, password, false).await;
+            let err = login.unwrap_err();
+            assert_eq!(exit_code_for_error(&err), exit_codes::PAM_AUTH_ERR);
+            let text = format!("{err:#}");
+            assert!(text.contains("too long") && !text.contains("xxx"), "{text}");
+        }
     }
 }

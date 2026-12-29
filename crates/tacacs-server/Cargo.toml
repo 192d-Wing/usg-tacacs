@@ -56,7 +56,7 @@ hyper = { version = "1.4", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 tower = "0.5"
-utoipa-swagger-ui = { version = "9.0.2", default-features = false, features = [
+utoipa-swagger-ui = { version = "10.0.2", default-features = false, features = [
     "axum",
     "vendored",
 ] }
@@ -71,6 +71,7 @@ opentelemetry_sdk.workspace = true
 opentelemetry-otlp.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3.14"
 rcgen = "0.14"
 usg-tacacs-client-tls.workspace = true

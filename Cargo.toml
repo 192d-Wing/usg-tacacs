@@ -14,7 +14,7 @@ members = [
 exclude = ["crates/tacacs-proto/fuzz"]
 
 [workspace.package]
-version = "0.83.0"
+version = "0.84.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -65,7 +65,7 @@ aws-lc-rs = { version = "1.17", features = ["fips"] }
 zeroize = "1.8"
 
 # EST client for zero-touch certificate provisioning
-usg-est-client = { git = "https://gitlab.com/192d-wing/usg-est-client.git", features = [
+usg-est-client = { git = "https://github.com/192d-Wing/usg-est-client.git", tag = "v3.0.0", features = [
   "csr-gen",
   "renewal",
 ] }
@@ -91,8 +91,9 @@ ldap3 = { version = "0.12", default-features = false, features = [
 ] }
 
 # Database
-sqlx = { version = "0.8", features = [
-  "runtime-tokio-rustls",
+sqlx = { version = "0.9.1", features = [
+  "runtime-tokio",
+  "tls-rustls-aws-lc-rs",
   "postgres",
   "uuid",
   "json",

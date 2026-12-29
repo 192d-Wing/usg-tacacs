@@ -35,6 +35,10 @@ selected.
 10. Test success, rejection, authorization denial, accounting, and server
     unavailability before closing the recovery session.
 
+If the server has no active secret for the source address, it closes the
+connection without a reply. The device then uses its next server or its local
+login, depending on its configuration. Test this case in step 10.
+
 Example server-side declaration:
 
 ```yaml
@@ -52,10 +56,14 @@ Example server-side declaration:
    authentication usage.
 3. Install the server trust chain on the NAD.
 4. Configure RFC 9887/TLS 1.3 on TCP/300 using vendor-supported commands.
-5. Declare the exact certificate identity in typed YAML.
+5. Declare every name of the certificate exactly in typed YAML.
 6. Capture the lab handshake and verify TLS 1.3, mutual authentication, peer
    identity, and absence of downgrade.
-7. Complete the same AAA failure and accounting tests as legacy onboarding.
+7. Verify that the device sets `TAC_PLUS_UNENCRYPTED_FLAG` in every packet, as
+   RFC 9887 section 4 requires. The server refuses a packet without it with an
+   ERROR and closes the connection. The audit event `packet_refused` with the
+   reason `unencrypted-flag-missing` identifies such a device.
+8. Complete the same AAA failure and accounting tests as legacy onboarding.
 
 ```yaml
 - name: tls-nad-001
@@ -67,6 +75,10 @@ Example server-side declaration:
 ```
 
 Do not reuse a shared-secret example and label it TLS.
+
+A device that does not set the flag cannot use the TLS listener, and no setting
+allows it. Ask the vendor for a release that follows RFC 9887, or use legacy
+TACACS+ on a protected network.
 
 ## Required validation
 

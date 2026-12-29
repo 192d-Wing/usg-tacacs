@@ -37,10 +37,10 @@
 //! Implements AU-3 (Content of Audit Records) by defining comprehensive
 //! audit event structures with all required fields.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
+use time::OffsetDateTime;
 
 /// Audit event types tracked by the TACACS+ server.
 ///
@@ -125,6 +125,31 @@ impl std::fmt::Display for AuditOutcome {
     }
 }
 
+/// RFC 3339 serialization that always normalizes to UTC.
+///
+/// # NIST Controls
+///
+/// | Control | Name | Implementation |
+/// |---------|------|----------------|
+/// | AU-8 | Time Stamps | Writes and reads event timestamps in UTC |
+mod utc_rfc3339 {
+    use serde::{Deserializer, Serializer};
+    use time::{serde::rfc3339, OffsetDateTime, UtcOffset};
+
+    pub fn serialize<S: Serializer>(
+        timestamp: &OffsetDateTime,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        rfc3339::serialize(&timestamp.to_offset(UtcOffset::UTC), serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<OffsetDateTime, D::Error> {
+        rfc3339::deserialize(deserializer).map(|timestamp| timestamp.to_offset(UtcOffset::UTC))
+    }
+}
+
 /// A comprehensive audit event.
 ///
 /// # NIST Controls
@@ -136,7 +161,8 @@ impl std::fmt::Display for AuditOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuditEvent {
     /// Event timestamp (UTC)
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "utc_rfc3339")]
+    pub timestamp: OffsetDateTime,
 
     /// Event type
     pub event_type: AuditEventType,
@@ -199,7 +225,7 @@ impl AuditEvent {
     /// | AU-8 | Time Stamps | Automatically captures current UTC time for event timestamp |
     pub fn new(event_type: AuditEventType, outcome: AuditOutcome) -> Self {
         Self {
-            timestamp: Utc::now(),
+            timestamp: OffsetDateTime::now_utc(),
             event_type,
             outcome,
             location: None,
@@ -337,5 +363,14 @@ mod tests {
         assert!(json.contains("\"username\":\"bob\""));
         assert!(json.contains("\"command\":\"reload\""));
         assert!(json.contains("\"reason\":\"Policy violation\""));
+    }
+
+    #[test]
+    fn test_audit_event_timestamp_is_rfc3339_utc() {
+        let json = r#"{"timestamp":"2026-01-18T09:30:00.25-05:00","event_type":"authn_success","outcome":"success"}"#;
+        let event: AuditEvent = serde_json::from_str(json).unwrap();
+        assert!(event.timestamp.offset().is_utc());
+        let written = serde_json::to_string(&event).unwrap();
+        assert!(written.contains("\"timestamp\":\"2026-01-18T14:30:00.25Z\""));
     }
 }

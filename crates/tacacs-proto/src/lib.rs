@@ -60,6 +60,7 @@ mod crypto;
 pub mod crypto;
 
 pub mod header;
+mod transport;
 mod util;
 
 pub use accounting::{AccountingRequest, AccountingResponse};
@@ -72,6 +73,7 @@ pub use capability::{
     capability_request, encode_capability,
 };
 pub use header::Header;
+pub use transport::{Transport, UnencryptedFlagMissing};
 
 pub const VERSION: u8 = 0xc << 4; // Major version 0xC, minor 0
 
@@ -85,6 +87,8 @@ pub const FLAG_SINGLE_CONNECT: u8 = 0x04;
 const ALLOWED_FLAGS: u8 = FLAG_UNENCRYPTED | FLAG_SINGLE_CONNECT;
 pub const MIN_SECRET_LEN: usize = 8;
 const MAX_PACKET_LENGTH: u32 = 65535;
+/// Largest reply body that the reply readers accept.
+const MAX_REPLY_LENGTH: u32 = 262_144;
 
 pub const AUTHEN_STATUS_PASS: u8 = 0x01;
 pub const AUTHEN_STATUS_FAIL: u8 = 0x02;
@@ -127,13 +131,14 @@ pub enum Packet {
     Capability(Capability),
 }
 
-/// Read one TACACS+ packet.
+/// Read one TACACS+ packet from a client.
 ///
-/// `secret = Some(...)` applies the RFC 8907 legacy body transform.
-/// `secret = None` treats the body as cleartext and is only safe when the
-/// caller has already established an authenticated, encrypted transport such
-/// as TACACS+ over TLS (RFC 9887).
-pub async fn read_packet<R>(reader: &mut R, secret: Option<&[u8]>) -> Result<Option<Packet>>
+/// The transport decides about `TAC_PLUS_UNENCRYPTED_FLAG` before the body is
+/// read or allocated. [`Transport::Legacy`] refuses a set flag and deobfuscates
+/// the body. [`Transport::Tls`] takes the body as it is, and gives
+/// [`UnencryptedFlagMissing`] for a clear flag; the caller must then answer
+/// with an ERROR and close the connection (RFC 9887 §4).
+pub async fn read_packet<R>(reader: &mut R, transport: Transport<'_>) -> Result<Option<Packet>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -142,14 +147,7 @@ where
         Err(err) if is_clean_eof(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
-    if header.flags & FLAG_UNENCRYPTED != 0 {
-        bail!("unencrypted TACACS+ packet received (deprecated and refused)");
-    }
-    if let Some(sec) = secret
-        && sec.len() < MIN_SECRET_LEN
-    {
-        bail!("shared secret too short; minimum {MIN_SECRET_LEN} bytes required");
-    }
+    transport.check_header(&header)?;
     header::validate_request_header(&header, None, ALLOWED_FLAGS, true, VERSION >> 4)?;
 
     if header.length > MAX_PACKET_LENGTH {
@@ -165,9 +163,7 @@ where
         .read_exact(&mut body)
         .await
         .with_context(|| "reading TACACS+ body")?;
-    if secret.is_some() {
-        crypto::apply_body_crypto(&header, &mut body, secret)?;
-    }
+    transport.transform_body(&header, &mut body)?;
 
     match header.packet_type {
         TYPE_AUTHOR => author::parse_author_body(header, &body)
@@ -188,12 +184,12 @@ where
 
 pub async fn read_author_request<R>(
     reader: &mut R,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
 ) -> Result<Option<AuthorizationRequest>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    match read_packet(reader, secret).await? {
+    match read_packet(reader, transport).await? {
         Some(Packet::Authorization(req)) => Ok(Some(req)),
         Some(Packet::Authentication(_)) => {
             bail!("got authentication packet when authorization expected")
@@ -204,83 +200,77 @@ where
     }
 }
 
-pub async fn write_author_response<W>(
+/// Write one reply. The transport decides about `TAC_PLUS_UNENCRYPTED_FLAG` and
+/// obfuscation, not the request that is answered.
+// RFC 8907 §4.5 and RFC 9887 §4: a legacy reply is always obfuscated, a TLS reply never.
+async fn write_reply<W>(
     writer: &mut W,
     request_header: &Header,
-    response: &AuthorizationResponse,
-    secret: Option<&[u8]>,
+    packet_type: u8,
+    mut body: Vec<u8>,
+    transport: Transport<'_>,
 ) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    if request_header.flags & FLAG_UNENCRYPTED != 0 {
-        bail!("unencrypted TACACS+ packet not permitted");
+    // On TLS the request may lack the flag: this also writes the ERROR reply that
+    // RFC 9887 §4 requires for such a request.
+    if matches!(transport, Transport::Legacy { .. }) {
+        transport.check_header(request_header)?;
     }
-    if let Some(sec) = secret
-        && sec.len() < MIN_SECRET_LEN
-    {
-        bail!("shared secret too short; minimum {MIN_SECRET_LEN} bytes required");
-    }
-    let mut body = author::encode_author_response(response)?;
-    let header = request_header.response(body.len() as u32)?;
-    if secret.is_some() {
-        crypto::apply_body_crypto(&header, &mut body, secret)?;
-    }
+    let length = u32::try_from(body.len()).context("reply body too long")?;
+    let mut header = request_header.response(length)?;
+    header.flags = (request_header.flags & FLAG_SINGLE_CONNECT) | transport.flag_bits();
     header::validate_response_header(
         &header,
-        Some(TYPE_AUTHOR),
+        Some(packet_type),
         ALLOWED_FLAGS,
         true,
         VERSION >> 4,
     )?;
+    transport.transform_body(&header, &mut body)?;
     header::write_header(writer, &header).await?;
     writer
         .write_all(&body)
         .await
-        .with_context(|| "writing authorization response body")?;
-    writer.flush().await.context("flushing response")
+        .context("writing reply body")?;
+    writer.flush().await.context("flushing reply")
+}
+
+pub async fn write_author_response<W>(
+    writer: &mut W,
+    request_header: &Header,
+    response: &AuthorizationResponse,
+    transport: Transport<'_>,
+) -> Result<()>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let body = author::encode_author_response(response)?;
+    write_reply(writer, request_header, TYPE_AUTHOR, body, transport)
+        .await
+        .context("writing authorization response")
 }
 
 pub async fn write_authen_reply<W>(
     writer: &mut W,
     request_header: &Header,
     reply: &AuthenReply,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
 ) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    if request_header.flags & FLAG_UNENCRYPTED != 0 {
-        bail!("unencrypted TACACS+ packet not permitted");
-    }
-    if let Some(sec) = secret
-        && sec.len() < MIN_SECRET_LEN
-    {
-        bail!("shared secret too short; minimum {MIN_SECRET_LEN} bytes required");
-    }
-    let mut body: Vec<u8> = authen::encode_authen_reply(reply)?;
-    let header: Header = request_header.response(body.len() as u32)?;
-    if secret.is_some() {
-        crypto::apply_body_crypto(&header, &mut body, secret)?;
-    }
-    header::validate_response_header(
-        &header,
-        Some(TYPE_AUTHEN),
-        ALLOWED_FLAGS,
-        true,
-        VERSION >> 4,
-    )?;
-    header::write_header(writer, &header).await?;
-    writer
-        .write_all(&body)
+    let body = authen::encode_authen_reply(reply)?;
+    write_reply(writer, request_header, TYPE_AUTHEN, body, transport)
         .await
-        .with_context(|| "writing authentication reply body")?;
-    writer.flush().await.context("flushing authen reply")
+        .context("writing authentication reply")
 }
 
 /// Write a client authentication START packet using the legacy RFC 8907 body
-/// transform. This API intentionally requires a shared secret; RFC 9887
-/// clients should send the clear body inside their authenticated TLS stream.
+/// transform. This API intentionally requires a shared secret, and a header with
+/// `TAC_PLUS_UNENCRYPTED_FLAG` set is an error; RFC 9887 clients send the clear
+/// body inside their authenticated TLS stream.
 pub async fn write_authen_start<W>(
     writer: &mut W,
     request: &AuthenStart,
@@ -334,75 +324,39 @@ pub async fn write_accounting_response<W>(
     writer: &mut W,
     request_header: &Header,
     response: &accounting::AccountingResponse,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
 ) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    if request_header.flags & FLAG_UNENCRYPTED != 0 {
-        bail!("unencrypted TACACS+ packet not permitted");
-    }
-    if let Some(sec) = secret
-        && sec.len() < MIN_SECRET_LEN
-    {
-        bail!("shared secret too short; minimum {MIN_SECRET_LEN} bytes required");
-    }
-    let mut body: Vec<u8> = accounting::encode_accounting_response(response)?;
-    let header: Header = request_header.response(body.len() as u32)?;
-    if secret.is_some() {
-        crypto::apply_body_crypto(&header, &mut body, secret)?;
-    }
-    header::validate_response_header(&header, Some(TYPE_ACCT), ALLOWED_FLAGS, true, VERSION >> 4)?;
-    header::write_header(writer, &header).await?;
-    writer
-        .write_all(&body)
+    let body = accounting::encode_accounting_response(response)?;
+    write_reply(writer, request_header, TYPE_ACCT, body, transport)
         .await
-        .with_context(|| "writing accounting response body")?;
-    writer.flush().await.context("flushing accounting response")
+        .context("writing accounting response")
 }
 
 pub async fn write_capability<W>(
     writer: &mut W,
     request_header: &Header,
     cap: &Capability,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
 ) -> Result<()>
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    if request_header.flags & FLAG_UNENCRYPTED != 0 {
-        bail!("unencrypted TACACS+ packet not permitted");
-    }
-    if let Some(sec) = secret {
-        ensure!(
-            sec.len() >= MIN_SECRET_LEN,
-            "shared secret too short; minimum {MIN_SECRET_LEN} bytes required"
-        );
-    }
-    let mut body = encode_capability(cap)?;
-    let header: Header = request_header.response(body.len() as u32)?;
-    if secret.is_some() {
-        crypto::apply_body_crypto(&header, &mut body, secret)?;
-    }
-    header::validate_response_header(
-        &header,
-        Some(TYPE_CAPABILITY),
-        ALLOWED_FLAGS,
-        true,
-        VERSION >> 4,
-    )?;
-    header::write_header(writer, &header).await?;
-    writer
-        .write_all(&body)
+    let body = encode_capability(cap)?;
+    write_reply(writer, request_header, TYPE_CAPABILITY, body, transport)
         .await
-        .with_context(|| "writing capability response body")?;
-    writer.flush().await.context("flushing capability response")
+        .context("writing capability response")
 }
 
-pub async fn read_authen_reply<R>(
+/// Read the header and body of one reply. `None` means that the peer closed the
+/// connection.
+async fn read_reply<R>(
     reader: &mut R,
-    secret: Option<&[u8]>,
-) -> Result<Option<AuthenReply>>
+    packet_type: u8,
+    transport: Transport<'_>,
+) -> Result<Option<(Header, Vec<u8>)>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
@@ -411,28 +365,39 @@ where
         Err(err) if is_clean_eof(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
-    if header.flags & FLAG_UNENCRYPTED != 0 {
-        bail!("unencrypted TACACS+ packet received (deprecated and refused)");
-    }
-    if secret.is_none() {
-        bail!("encrypted TACACS+ packet received without a shared secret");
-    }
+    transport.check_header(&header)?;
     header::validate_response_header(
         &header,
-        Some(TYPE_AUTHEN),
+        Some(packet_type),
         ALLOWED_FLAGS,
         true,
         VERSION >> 4,
     )?;
-
+    ensure!(
+        header.length <= MAX_REPLY_LENGTH,
+        "TACACS+ reply length {} exceeds limit {MAX_REPLY_LENGTH}",
+        header.length
+    );
     let mut body = vec![0u8; header.length as usize];
     reader
         .read_exact(&mut body)
         .await
-        .with_context(|| "reading TACACS+ authen reply body")?;
-    crypto::apply_body_crypto(&header, &mut body, secret)?;
-    let reply = authen::parse_authen_reply(header, &body)?;
-    Ok(Some(reply))
+        .context("reading TACACS+ reply body")?;
+    transport.transform_body(&header, &mut body)?;
+    Ok(Some((header, body)))
+}
+
+pub async fn read_authen_reply<R>(
+    reader: &mut R,
+    transport: Transport<'_>,
+) -> Result<Option<AuthenReply>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let Some((header, body)) = read_reply(reader, TYPE_AUTHEN, transport).await? else {
+        return Ok(None);
+    };
+    authen::parse_authen_reply(header, &body).map(Some)
 }
 
 fn parse_author_response_body(body: &[u8]) -> Result<AuthorizationResponse> {
@@ -484,52 +449,17 @@ fn parse_author_response_body(body: &[u8]) -> Result<AuthorizationResponse> {
     })
 }
 
-async fn read_and_decrypt_body<R>(
-    reader: &mut R,
-    header: &Header,
-    secret: Option<&[u8]>,
-    context: String,
-) -> Result<Vec<u8>>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut body = vec![0u8; header.length as usize];
-    reader
-        .read_exact(&mut body)
-        .await
-        .with_context(|| context.clone())?;
-    crypto::apply_body_crypto(header, &mut body, secret)?;
-    Ok(body)
-}
-
 pub async fn read_author_response<R>(
     reader: &mut R,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
 ) -> Result<Option<AuthorizationResponse>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let header = match header::read_header(reader).await {
-        Ok(h) => h,
-        Err(err) if is_clean_eof(&err) => return Ok(None),
-        Err(err) => return Err(err),
+    let Some((_, body)) = read_reply(reader, TYPE_AUTHOR, transport).await? else {
+        return Ok(None);
     };
-    if header.flags & FLAG_UNENCRYPTED != 0 {
-        bail!("unencrypted TACACS+ packet received (deprecated and refused)");
-    }
-    if secret.is_none() {
-        bail!("encrypted TACACS+ packet received without a shared secret");
-    }
-    validate_author_response_header(&header)?;
-    let body = read_and_decrypt_body(
-        reader,
-        &header,
-        secret,
-        "reading TACACS+ authorization response body".to_string(),
-    )
-    .await?;
-    let response = parse_author_response_body(&body)?;
-    Ok(Some(response))
+    parse_author_response_body(&body).map(Some)
 }
 
 pub fn validate_author_response_header(header: &Header) -> Result<()> {
@@ -879,7 +809,7 @@ fn validate_acct_numeric_attrs(req: &AccountingRequest, is_stop: bool) -> Result
         Ok(None)
     };
 
-    parse_u32("task_id")?;
+    // Not task_id: RFC 8907 §8.3 forbids assumptions about its format.
     parse_u32("elapsed_time")?;
     let status_val = parse_u32("status")?;
     for key in ["bytes_in", "bytes_out", "elapsed_seconds"].iter() {
@@ -988,32 +918,15 @@ fn parse_acct_response_body(body: &[u8]) -> Result<accounting::AccountingRespons
 
 pub async fn read_accounting_response<R>(
     reader: &mut R,
-    secret: Option<&[u8]>,
+    transport: Transport<'_>,
 ) -> Result<Option<accounting::AccountingResponse>>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let header = match header::read_header(reader).await {
-        Ok(h) => h,
-        Err(err) if is_clean_eof(&err) => return Ok(None),
-        Err(err) => return Err(err),
+    let Some((_, body)) = read_reply(reader, TYPE_ACCT, transport).await? else {
+        return Ok(None);
     };
-    if header.flags & FLAG_UNENCRYPTED != 0 {
-        bail!("unencrypted TACACS+ packet received (deprecated and refused)");
-    }
-    if secret.is_none() {
-        bail!("encrypted TACACS+ packet received without a shared secret");
-    }
-    validate_accounting_response_header(&header)?;
-    let body = read_and_decrypt_body(
-        reader,
-        &header,
-        secret,
-        "reading TACACS+ accounting response body".to_string(),
-    )
-    .await?;
-    let response = parse_acct_response_body(&body)?;
-    Ok(Some(response))
+    parse_acct_response_body(&body).map(Some)
 }
 
 fn is_clean_eof(err: &anyhow::Error) -> bool {
@@ -1024,13 +937,16 @@ fn is_clean_eof(err: &anyhow::Error) -> bool {
 }
 
 #[cfg(test)]
+mod transport_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
     async fn tls_transport_reads_clear_pap_body_without_legacy_secret() {
-        let user = b"john.e.willman3.mil";
+        let user = b"alex.q.example1.mil";
         let password = b"temporary-password";
         let mut body = vec![
             AUTHEN_ACTION_LOGIN,
@@ -1048,7 +964,7 @@ mod tests {
             version: VERSION,
             packet_type: TYPE_AUTHEN,
             seq_no: 1,
-            flags: 0,
+            flags: FLAG_UNENCRYPTED,
             session_id: 42,
             length: body.len() as u32,
         };
@@ -1058,11 +974,14 @@ mod tests {
             client.write_all(&body).await.unwrap();
         });
 
-        let packet = read_packet(&mut server, None).await.unwrap().unwrap();
+        let packet = read_packet(&mut server, Transport::Tls)
+            .await
+            .unwrap()
+            .unwrap();
         let Packet::Authentication(AuthenPacket::Start(start)) = packet else {
             panic!("expected PAP authentication start");
         };
-        assert_eq!(start.user, "john.e.willman3.mil");
+        assert_eq!(start.user, "alex.q.example1.mil");
         assert_eq!(start.data, password);
     }
 
@@ -1434,14 +1353,17 @@ mod tests {
     }
 
     #[test]
-    fn validate_accounting_request_non_numeric_task_id_fails() {
-        let req = AccountingRequest::builder(123, ACCT_FLAG_START)
-            .with_service("shell")
-            .add_arg("task_id=abc".to_string());
+    fn validate_accounting_request_accepts_any_task_id_format() {
+        for task_id in ["abc", "0x2A", "4294967296", ""] {
+            let req = AccountingRequest::builder(123, ACCT_FLAG_START)
+                .with_service("shell")
+                .with_task_id(task_id);
+            assert!(validate_accounting_request(&req).is_ok(), "{task_id}");
 
-        let result = validate_accounting_request(&req);
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("numeric"));
+            let bad = req.add_arg("elapsed_time=soon".to_string());
+            let error = validate_accounting_request(&bad).unwrap_err();
+            assert!(error.to_string().contains("numeric"));
+        }
     }
 
     #[test]
