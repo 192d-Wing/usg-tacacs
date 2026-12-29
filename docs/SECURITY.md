@@ -263,6 +263,10 @@ usg-tacacs-server \
 
 ### EST Certificate Provisioning
 
+The URL must be `https`, and the EST server must support TLS 1.3. New private keys
+are ECDSA P-384, so the CA must accept them, and so must the devices that connect
+to the TLS listener.
+
 ```bash
 usg-tacacs-server \
   --listen-tls 0.0.0.0:300 \
