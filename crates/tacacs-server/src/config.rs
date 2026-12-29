@@ -434,7 +434,7 @@ pub struct Args {
     #[arg(long, default_value_t = false, env = "EST_ENABLED")]
     pub est_enabled: bool,
 
-    /// EST server URL (e.g., https://est.example.com/.well-known/est).
+    /// EST server URL (e.g., https://est.example.com). Only host and port are used.
     #[arg(long, env = "EST_SERVER_URL")]
     pub est_server_url: Option<String>,
 
@@ -461,7 +461,14 @@ pub struct Args {
     #[arg(long, env = "EST_CLIENT_KEY")]
     pub est_client_key_path: Option<PathBuf>,
 
-    /// EST CA label for fetching the EST server's CA certificate.
+    /// PEM file with the CAs that may sign the certificate of the EST server.
+    ///
+    /// When set, no other CA is trusted for EST. Without it, every CA of the default
+    /// trust store is accepted, and the server logs a warning.
+    #[arg(long, env = "EST_SERVER_CA_FILE")]
+    pub est_server_ca_file: Option<PathBuf>,
+
+    /// EST CA label: selects one of several CAs of the EST server.
     #[arg(long, env = "EST_CA_LABEL")]
     pub est_ca_label: Option<String>,
 
@@ -485,13 +492,15 @@ pub struct Args {
     #[arg(long, default_value = "/etc/tacacs/ca.crt", env = "EST_CA_CERT_PATH")]
     pub est_ca_cert_path: PathBuf,
 
-    /// EST certificate renewal threshold as percentage of remaining time (default: 70).
-    /// Renew when <= this percentage of time until expiry remains.
-    #[arg(long, default_value_t = 70, env = "EST_RENEWAL_THRESHOLD")]
+    /// EST certificate renewal threshold as percentage of the certificate lifetime
+    /// (1 to 99). Renew when this percentage of the lifetime has elapsed.
+    #[arg(long, default_value_t = 70, env = "EST_RENEWAL_THRESHOLD",
+          value_parser = clap::value_parser!(u8).range(1..=99))]
     pub est_renewal_threshold_percent: u8,
 
     /// EST certificate renewal check interval in seconds (default: 3600 = 1 hour).
-    #[arg(long, default_value_t = 3600, env = "EST_RENEWAL_CHECK_INTERVAL")]
+    #[arg(long, default_value_t = 3600, env = "EST_RENEWAL_CHECK_INTERVAL",
+          value_parser = clap::value_parser!(u64).range(1..))]
     pub est_renewal_check_interval_secs: u64,
 
     /// EST bootstrap enrollment timeout in seconds (default: 300 = 5 minutes).
@@ -852,6 +861,7 @@ pub fn build_est_config(
         password_file: args.est_password_file.clone(),
         client_cert_path: args.est_client_cert_path.clone(),
         client_key_path: args.est_client_key_path.clone(),
+        server_ca_path: args.est_server_ca_file.clone(),
         ca_label: args.est_ca_label.clone(),
         common_name: common_name.clone(),
         organization: args.est_organization.clone(),
@@ -1398,6 +1408,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -1527,6 +1538,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -1654,6 +1666,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -1781,6 +1794,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -1909,6 +1923,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -2036,6 +2051,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -2267,6 +2283,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -2391,6 +2408,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -2515,6 +2533,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
@@ -2644,6 +2663,7 @@ mod tests {
             est_password_file: None,
             est_client_cert_path: None,
             est_client_key_path: None,
+            est_server_ca_file: None,
             est_ca_label: None,
             est_common_name: None,
             est_organization: None,
