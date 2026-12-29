@@ -24,9 +24,11 @@ pub async fn make_rustls_config_from_env() -> Result<RustlsConfig> {
     let server_key = load_key(&key_path)?;
     let client_roots = load_ca_roots(&client_ca_path)?;
 
-    let base = WebPkiClientVerifier::builder(Arc::new(client_roots))
-        .build()
-        .context("failed building client verifier")?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let base =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), provider.clone())
+            .build()
+            .context("failed building client verifier")?;
 
     let verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
         if allowed_cn.is_empty() && allowed_san.is_empty() {
@@ -39,7 +41,9 @@ pub async fn make_rustls_config_from_env() -> Result<RustlsConfig> {
             ))
         };
 
-    let cfg = rustls::ServerConfig::builder()
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("selecting TLS versions")?
         .with_client_cert_verifier(verifier)
         .with_single_cert(server_certs, server_key)
         .context("failed building rustls ServerConfig")?;
